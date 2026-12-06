@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...core.bg import run_bg
-from ..anim import clamp
+from ..anim import Spring, clamp
 from ..theme import G, W, icon_font, theme, ui_font
 from ..widgets import (Card, Hoverable, IconButton, Label, PillButton, ScrollArea, Segmented, Slider, Sparkline,
                        Themed, Tile, fmt_bytes, hbox, painter, vbox)
@@ -69,8 +69,171 @@ def styled_menu(parent=None) -> QtWidgets.QMenu:
     return m
 
 
+class _SwitchPill(Hoverable):
+    """胶囊开关按钮（Clash 卡片底部的 系统代理 / TUN）。"""
+    def __init__(self, glyph: str, title: str, parent=None, height: int = 30):
+        super().__init__(parent)
+        self.glyph = glyph
+        self.title = title
+        self.on = False
+        self._on_s = Spring(0, 420, 0.85, 0.005)
+        self.setFixedHeight(height)
+
+    def set_on(self, on: bool):
+        on = bool(on)
+        if on != self.on:
+            self.on = on
+            self._on_s.to(1.0 if on else 0.0)
+            self._kick()
+
+    def _tick(self):
+        self._on_s.step(0.016)
+        super()._tick()
+        if not self._on_s.rest and not self._timer.isActive():
+            self._timer.start()
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        s = self.press_scale()
+        p.translate(r.center())
+        p.scale(s, s)
+        p.translate(-r.center())
+        t = clamp(self._on_s.x, 0.0, 1.0)
+        off = theme.card(1.0 + 0.4 * self._hover.x)
+        on_c = theme.on_color()
+        bg = QtGui.QColor(
+            round(off.red() + (on_c.red() - off.red()) * t),
+            round(off.green() + (on_c.green() - off.green()) * t),
+            round(off.blue() + (on_c.blue() - off.blue()) * t),
+            round(off.alpha() + (245 - off.alpha()) * t))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        fg = theme.on_fg() if t > 0.5 else theme.text(0.88)
+        p.setPen(fg)
+        x = r.x() + 10
+        p.setFont(icon_font(12.5))
+        p.drawText(QtCore.QRectF(x, r.y(), 16, r.height()), Qt.AlignmentFlag.AlignCenter, self.glyph)
+        x += 19
+        sw_w, sw_h = 26.0, 14.0
+        sw_r = QtCore.QRectF(r.right() - sw_w - 8, r.center().y() - sw_h / 2, sw_w, sw_h)
+        p.setFont(ui_font(12, W.Medium))
+        tw = max(0, sw_r.left() - x - 6)
+        p.drawText(QtCore.QRectF(x, r.y(), tw, r.height()),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                   QtGui.QFontMetrics(p.font()).elidedText(self.title, Qt.TextElideMode.ElideRight, int(tw)))
+        # 右侧小拨动开关
+        p.setBrush(QtGui.QColor(255, 255, 255, 85) if t > 0.5 else theme.track())
+        p.drawRoundedRect(sw_r, sw_h / 2, sw_h / 2)
+        kd = sw_h - 4
+        kx = sw_r.x() + 2 + (sw_w - sw_h) * t
+        p.setBrush(QtGui.QColor(255, 255, 255, 240))
+        p.drawEllipse(QtCore.QRectF(kx, sw_r.y() + 2, kd, kd))
+
+
+class _AppIconBtn(Hoverable):
+    """音量合成器行左侧的应用图标，点击静音。"""
+    def __init__(self, pm: QtGui.QPixmap | None, muted: bool = False, parent=None):
+        super().__init__(parent)
+        self.pm = pm
+        self.muted = muted
+        self.setFixedSize(24, 24)
+        self.setToolTip("点击静音 / 取消静音")
+
+    def set_data(self, pm: QtGui.QPixmap | None, muted: bool):
+        if pm is not None:
+            self.pm = pm
+        self.muted = muted
+        self.update()
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect())
+        s = self.press_scale()
+        p.translate(r.center())
+        p.scale(s, s)
+        p.translate(-r.center())
+        if self._hover.x > 0.01:
+            bg = QtGui.QColor(theme.hover())
+            bg.setAlphaF(bg.alphaF() * self._hover.x)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(r, 6, 6)
+        if self.muted:
+            p.setOpacity(0.38)
+        if self.pm and not self.pm.isNull():
+            ir = r.adjusted(2, 2, -2, -2)
+            p.drawPixmap(ir.toRect(), self.pm)
+        else:
+            p.setFont(icon_font(14))
+            p.setPen(theme.text(0.85))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, G.APPS)
+        if self.muted:
+            p.setOpacity(1.0)
+            p.setPen(QtGui.QPen(theme.up(), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QtCore.QPointF(r.left() + 4, r.bottom() - 4), QtCore.QPointF(r.right() - 4, r.top() + 4))
+
+
+class _MiniSlider(Slider):
+    """无左侧图标的紧凑型音量滑块（音量合成器用）。"""
+    def __init__(self, parent=None, height: int = 24):
+        super().__init__("", parent, height=height)
+
+    def mousePressEvent(self, e):
+        self._icon_press = False
+        self.dragging = True
+        self.value = self._val_at(e.position().x())
+        self.shown.to(self.value)
+        self._kick()
+        self.moved.emit(self.value)
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        rad = r.height() / 2
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(r, rad, rad)
+        p.fillPath(path, theme.track())
+        v = clamp(self.shown.x, 0, 1)
+        if v > 0:
+            fw = max(r.height(), r.width() * v)
+            fr = QtCore.QRectF(r.x(), r.y(), fw, r.height())
+            fp = QtGui.QPainterPath()
+            fp.addRoundedRect(fr, rad, rad)
+            p.fillPath(fp, theme.fill())
+        txt = self.label or f"{round(v * 100)}"
+        p.setFont(ui_font(11, W.Medium, num=True))
+        p.setPen(QtGui.QColor(30, 30, 34, 180) if v > 0.72 else theme.text2())
+        p.drawText(r.adjusted(0, 0, -10, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, txt)
+
+
+class _MixerRow(QtWidgets.QWidget):
+    def __init__(self, key: str, name: str, pm: QtGui.QPixmap | None, vol: float, muted: bool,
+                 on_vol, on_mute, parent=None):
+        super().__init__(parent)
+        self.key = key
+        self.icon_btn = _AppIconBtn(pm, muted)
+        self.icon_btn.clicked.connect(lambda: on_mute(self.key))
+        self.name_lbl = Label(name, 12, W.Medium)
+        self.name_lbl.setFixedWidth(84)
+        self.slider = _MiniSlider(height=24)
+        self.slider.set_value(0.0 if muted else vol, animate=False)
+        self.slider.label = "静音" if muted else ""
+        self.slider.moved.connect(lambda v: on_vol(self.key, v))
+        self.setFixedHeight(28)
+        self.setLayout(hbox(self.icon_btn, self.name_lbl, (self.slider, 1), spacing=6))
+
+    def sync(self, name: str, pm: QtGui.QPixmap | None, vol: float, muted: bool):
+        self.name_lbl.setText(name)
+        self.icon_btn.set_data(pm, muted)
+        if not self.slider.dragging:
+            self.slider.label = "静音" if muted else ""
+            self.slider.set_value(0.0 if muted else vol)
+
+
 class ControlsPage(Page):
-    key, glyph, title, height = "ctl", G.SLIDERS, "控制", 180
+    key, glyph, title, height = "ctl", G.SLIDERS, "控制", 290
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -79,42 +242,87 @@ class ControlsPage(Page):
         self.vol.moved.connect(self._set_vol)
         self.vol.icon_clicked.connect(lambda: ctx.audio.toggle_mute())
         self.bri.moved.connect(lambda v: ctx.brightness.set(None, round(v * 100)))
+
+        # 右上 2x2 磁贴：WLAN / 蓝牙 / 移动热点 / 声音输出
         self.wifi = Tile(G.WIFI, "WLAN")
         self.bt = Tile(G.BT, "蓝牙")
-        self.proxy = Tile(G.GLOBE, "系统代理")
-        self.tun = Tile(G.BOLT, "TUN 模式")
+        self.hotspot = Tile(G.HOTSPOT, "移动热点")
+        self.output = Tile(G.HEADPHONE, "声音输出")
         self._radio = {}
         self._clash = {}
         self.wifi.clicked.connect(lambda: self._toggle("wifi"))
         self.bt.clicked.connect(lambda: self._toggle("bt"))
-        self.proxy.clicked.connect(lambda: ctx.clash.set_sysproxy(not self._clash.get("sysproxy")))
-        self.tun.clicked.connect(lambda: ctx.clash.set_tun(not self._clash.get("tun")))
+        self.hotspot.clicked.connect(self._toggle_hotspot)
+        self.output.clicked.connect(self._output_menu)
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(8)
-        for i, t in enumerate((self.wifi, self.bt, self.proxy, self.tun)):
+        grid.setContentsMargins(0, 0, 0, 0)
+        for i, t in enumerate((self.wifi, self.bt, self.hotspot, self.output)):
             grid.addWidget(t, i // 2, i % 2)
-
-        # Clash 卡片
-        self.card = Card(radius=18)
-        self.mode = Segmented([n for _, n in MODES])
-        self.mode.setFixedWidth(168)
-        self.mode.changed.connect(lambda i: ctx.clash.set_mode(MODES[i][0]))
-        self.node = PillButton("节点", G.GLOBE, height=28)
-        self.node.clicked.connect(self._node_menu)
-        self.node.setMaximumWidth(190)
-        self.speed = Label("", 11.5, level=2, num=True)
-        self.clash_state = Label("Clash Verge", 13, W.DemiBold)
-        openv = IconButton(G.OPEN, 28, 12, "打开 Clash Verge")
-        openv.clicked.connect(lambda: ctx.clash.open_app())
-        self.card.setLayout(vbox(hbox(self.clash_state, None, self.speed, openv, spacing=6),
-                                 hbox(self.mode, None, self.node, spacing=8), spacing=6, margins=(14, 10, 10, 10)))
-        left = vbox(self.vol, self.bri, self.card, None, spacing=8)
-        for w in (self.card, self.proxy, self.tun):
-            w.hide()
         gw = QtWidgets.QWidget()
         gw.setLayout(grid)
-        gw.setFixedWidth(270)
-        self.setLayout(hbox((left, 1), vbox(None, gw, None), spacing=10))
+
+        # 左下 Clash 卡片（集成系统代理与 TUN 开关）
+        self.card = Card(radius=18)
+        self.mode = Segmented([n for _, n in MODES], height=28)
+        self.mode.changed.connect(lambda i: ctx.clash.set_mode(MODES[i][0]))
+        self.node = PillButton("节点", G.GLOBE, height=30)
+        self.node.clicked.connect(self._node_menu)
+        self.node.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.proxy_sw = _SwitchPill(G.GLOBE, "系统代理", height=30)
+        self.tun_sw = _SwitchPill(G.BOLT, "TUN", height=30)
+        self.proxy_sw.clicked.connect(lambda: ctx.clash.set_sysproxy(not self._clash.get("sysproxy")))
+        self.tun_sw.clicked.connect(lambda: ctx.clash.set_tun(not self._clash.get("tun")))
+        self.speed = Label("", 11.5, level=2, num=True)
+        self.clash_state = Label("Clash Verge", 13, W.DemiBold)
+        openv = IconButton(G.OPEN, 26, 12, "打开 Clash Verge")
+        openv.clicked.connect(lambda: ctx.clash.open_app())
+        self.card.setLayout(vbox(
+            hbox(self.clash_state, None, self.speed, openv, spacing=6),
+            self.mode,
+            self.node,
+            hbox((self.proxy_sw, 1), (self.tun_sw, 1), spacing=8),
+            spacing=8, margins=(14, 12, 12, 12)))
+        self.card.hide()
+
+        # 左下 硬件温控卡片（无 Clash Verge 时显示，参考温控卡片风格）
+        self.hw_card = Card(radius=18)
+        self.hw_head_r = Label("CPU --%  GPU --°", 11.5, level=2, num=True)
+        self.hw_gpu_v = Label("--", 12, W.Medium, num=True)
+        self.hw_vram_v = Label("--", 12, W.Medium, num=True)
+        self.hw_bat_v = Label("--", 12, W.Medium, num=True)
+        self.hw_card.setLayout(vbox(
+            hbox(Label("硬件状态", 13, W.DemiBold), None, self.hw_head_r),
+            hbox(Label("显卡负载 / 功耗", 12, level=2), None, self.hw_gpu_v),
+            hbox(Label("显存占用", 12, level=2), None, self.hw_vram_v),
+            hbox(Label("电源 / 电池", 12, level=2), None, self.hw_bat_v),
+            spacing=6, margins=(14, 11, 14, 11)))
+        self._hw_busy = False
+
+        # 右下 音量合成器卡片
+        self.mixer_card = Card(radius=18)
+        self._mix_rows: dict[str, _MixerRow] = {}
+        self._mix_box = vbox(spacing=6, margins=(0, 0, 4, 0))
+        self._mix_box.addStretch(1)
+        self._mix_empty = Label("暂无发声应用", 11.5, level=3, align=Qt.AlignmentFlag.AlignCenter)
+        self._mix_box.insertWidget(0, self._mix_empty)
+        mix_wrap = QtWidgets.QWidget()
+        mix_wrap.setLayout(self._mix_box)
+        self._mix_scroll = ScrollArea()
+        self._mix_scroll.setWidget(mix_wrap)
+        self.mixer_card.setLayout(vbox(
+            hbox(Label("音量合成器", 12.5, W.DemiBold), None, Label("点击应用图标静音", 10.5, level=3)),
+            (self._mix_scroll, 1),
+            spacing=6, margins=(12, 10, 10, 10)))
+
+        self._mix_timer = QtCore.QTimer(self, interval=3000, timeout=self._on_tick)
+
+        left = vbox(self.vol, self.bri, self.card, (self.hw_card, 1), spacing=8)
+        right = vbox(gw, (self.mixer_card, 1), spacing=8)
+        rw = QtWidgets.QWidget()
+        rw.setLayout(right)
+        rw.setFixedWidth(288)
+        self.setLayout(hbox((left, 1), rw, spacing=10))
 
     def _toggle(self, kind: str):
         """可用就切换开关；检测不到（台式机没蓝牙 / 驱动不支持）时打开对应的系统设置页。"""
@@ -129,17 +337,91 @@ class ControlsPage(Page):
         else:
             self.ctx.radio.set_wifi(not self._radio.get("wifi_on"))
 
+    def _toggle_hotspot(self):
+        import os
+        if not self._radio.get("hotspot_available", False):
+            os.startfile("ms-settings:network-mobilehotspot")  # noqa: S606
+            if self.island:
+                self.island.collapse()
+            return
+        target = not self._radio.get("hotspot_on", False)
+        self.hotspot.set_state(target, "切换中…")
+        self.ctx.radio.set_hotspot(target)
+
+    def _output_menu(self):
+        devs = self.ctx.audio.list_outputs()
+        if not devs:
+            import os
+            os.startfile("ms-settings:sound")  # noqa: S606
+            if self.island:
+                self.island.collapse()
+            return
+        m = styled_menu(self)
+        for d in devs:
+            a = m.addAction(("✓  " if d["active"] else "    ") + d["name"])
+            a.triggered.connect(lambda _=False, did=d["id"]: self.ctx.audio.set_output(did))
+        if self.island:
+            self.island.locks.add("menu")
+            m.aboutToHide.connect(lambda: self.island.locks.discard("menu"))
+        m.popup(QtGui.QCursor.pos())
+
     def _set_vol(self, v: float):
         a = self.ctx.audio
         a.set_volume(v)
         if v > 0.001 and a.muted():
             a.set_muted(False)          # 调大音量时顺便取消静音（否则看起来"没反应"）
 
+    def _set_app_vol(self, key: str, v: float):
+        self.ctx.audio.set_app_volume(key, v)
+        row = self._mix_rows.get(key)
+        if row and v > 0.001 and row.icon_btn.muted:
+            row.icon_btn.set_data(None, False)
+            row.slider.label = ""
+
+    def _toggle_app_mute(self, key: str):
+        res = self.ctx.audio.toggle_app_mute(key)
+        row = self._mix_rows.get(key)
+        if res is not None and row is not None:
+            vol, muted = res
+            row.sync(row.name_lbl.text(), None, vol, muted)
+
+    def _on_tick(self):
+        self._refresh_mixer()
+        self._poll_hw()
+
+    def _refresh_mixer(self):
+        if any(r.slider.dragging for r in self._mix_rows.values()):
+            return
+        sessions = self.ctx.audio.list_sessions()
+        seen = set()
+        for idx, s in enumerate(sessions):
+            key = s["key"]
+            seen.add(key)
+            img = self.ctx.windows._exe_icon(s["exe"]) if s.get("exe") else None
+            pm = QtGui.QPixmap.fromImage(img) if isinstance(img, QtGui.QImage) and not img.isNull() else None
+            row = self._mix_rows.get(key)
+            if row is None:
+                row = _MixerRow(key, s["name"], pm, s["volume"], s["muted"],
+                                self._set_app_vol, self._toggle_app_mute)
+                self._mix_rows[key] = row
+                self._mix_box.insertWidget(self._mix_box.count() - 1, row)
+            else:
+                row.sync(s["name"], pm, s["volume"], s["muted"])
+        for key in list(self._mix_rows):
+            if key not in seen:
+                w = self._mix_rows.pop(key)
+                self._mix_box.removeWidget(w)
+                w.deleteLater()
+        self._mix_empty.setVisible(not sessions)
+
     # --- 数据 ---
     def set_volume(self, v: float, muted: bool):
         self.vol.glyph = G.MUTE if muted else (G.VOLUME_LOW if v < 0.34 else G.VOLUME)
         self.vol.label = "静音" if muted else ""
         self.vol.set_value(v)
+
+    def set_output(self, _dev_id: str, name: str):
+        self.output.set_state(bool(name), name or "无输出设备", bool(name))
 
     def set_brightness(self, mons: list):
         if not mons:
@@ -160,15 +442,19 @@ class ControlsPage(Page):
         bt_ok = d.get("bt_available", True)
         self.bt.set_state(bool(d.get("bt_on")),
                           ("已开启" if d.get("bt_on") else "已关闭") if bt_ok else "未检测到 · 点击打开设置", bt_ok)
+        hs_ok = d.get("hotspot_available", False)
+        hs_on = bool(d.get("hotspot_on"))
+        hs_ssid = d.get("hotspot_ssid") or ""
+        hs_sub = (hs_ssid or "已开启") if hs_on else (hs_ssid or ("已关闭" if hs_ok else "不可用"))
+        self.hotspot.set_state(hs_on, hs_sub, hs_ok)
 
     def set_clash(self, d: dict):
         self._clash = d
-        ok = d.get("ok")
-        # 只有检测到 Clash Verge 在运行时才显示代理相关的卡片和磁贴（没装的用户看不到无用的面板）
-        for w in (self.card, self.proxy, self.tun):
-            w.setVisible(bool(ok))
-        self.proxy.set_state(bool(d.get("sysproxy")), "127.0.0.1" if d.get("sysproxy") else "已关闭")
-        self.tun.set_state(bool(d.get("tun")), "已开启" if d.get("tun") else "已关闭", bool(ok))
+        ok = bool(d.get("ok"))
+        self.card.setVisible(ok)
+        self.hw_card.setVisible(not ok)
+        self.proxy_sw.set_on(bool(d.get("sysproxy")))
+        self.tun_sw.set_on(bool(d.get("tun")))
         if ok:
             self.clash_state.setText("Clash Verge")
             self.speed.setText(f"↑ {fmt_bytes(d.get('up', 0), True)}   ↓ {fmt_bytes(d.get('down', 0), True)}")
@@ -206,6 +492,53 @@ class ControlsPage(Page):
         super().on_show()
         self.ctx.brightness.refresh()
         self.ctx.radio.refresh()
+        did, name = self.ctx.audio.current_output()
+        self.set_output(did, name)
+        # 延迟到页面切换动画完成后再扫描音频会话，避免主线程卡顿掉帧
+        QtCore.QTimer.singleShot(240, self._refresh_if_active)
+        self._mix_timer.start()
+
+    def _refresh_if_active(self):
+        if self.active:
+            self._refresh_mixer()
+            self._poll_hw()
+
+    def _poll_hw(self):
+        if self._hw_busy or not self.hw_card.isVisible():
+            return
+        from ...services.system import sample_hw_snapshot
+        self._hw_busy = True
+
+        def done(d):
+            self._hw_busy = False
+            cpu = d.get("cpu")
+            gt = d.get("gpu_temp")
+            self.hw_head_r.setText(f"CPU {cpu if cpu is not None else '--'}%   GPU {gt if gt is not None else '--'}°")
+            gu = d.get("gpu")
+            gp = d.get("gpu_power")
+            gc = d.get("gpu_clock")
+            if gu is not None:
+                pw = f"{gp:.1f}W" if gp is not None else "--"
+                clk = f" · {gc}MHz" if gc is not None else ""
+                self.hw_gpu_v.setText(f"{gu}% · {pw}{clk}")
+            else:
+                self.hw_gpu_v.setText("--")
+            mu, mt = d.get("gpu_mem_used"), d.get("gpu_mem_total")
+            self.hw_vram_v.setText(f"{mu / 1024:.1f} / {mt / 1024:.1f} GB" if mu is not None and mt else "--")
+            bat, plug = d.get("battery"), d.get("plugged")
+            if bat is not None:
+                self.hw_bat_v.setText(f"{bat}% · {'已接通电源' if plug else '电池供电'}")
+            else:
+                self.hw_bat_v.setText(f"内存 {d.get('mem', '--')}%")
+
+        def err(_e):
+            self._hw_busy = False
+
+        run_bg(sample_hw_snapshot, on_done=done, on_error=err)
+
+    def on_hide(self):
+        super().on_hide()
+        self._mix_timer.stop()
 
 
 # ======================================================================== 窗口切换

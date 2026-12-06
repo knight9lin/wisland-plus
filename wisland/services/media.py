@@ -114,6 +114,7 @@ class MediaService(QtCore.QObject):
         self._cover_tries = 0
         self._last_emit = None
         self._netease = NeteaseLog()
+        self._smtc_clock = {"key": None, "pos": 0.0, "stamp": 0.0}
 
     # ---------------- 生命周期 ----------------
     def start(self):
@@ -206,14 +207,27 @@ class MediaService(QtCore.QObject):
         if ne is not None:
             aid = (s.source_app_user_model_id or "").lower() if s is not None else ""
             smtc_playing = False
+            smtc_title = ""
             if s is not None:
                 try:
                     info = s.get_playback_info()
                     smtc_playing = info is not None and int(info.playback_status) == _PLAYING
+                    if "cloudmusic" in aid:
+                        props_chk = await s.try_get_media_properties_async()
+                        smtc_title = (props_chk.title or "").strip() if props_chk else ""
                 except Exception:  # noqa: BLE001
                     pass
-            if s is None or "cloudmusic" in aid or (ne["playing"] and not smtc_playing):
+            # 若网易云 SMTC 已切到新歌，说明 cloudmusic.elog 滞后了，不能继续用旧日志
+            ne_fresh = True
+            if "cloudmusic" in aid and smtc_title:
+                nt = (ne.get("title") or "").strip().casefold()
+                st_t = smtc_title.casefold()
+                if nt and st_t and nt != st_t and nt not in st_t and st_t not in nt:
+                    ne_fresh = False
+            if ne_fresh and (s is None or "cloudmusic" in aid or (ne["playing"] and not smtc_playing)):
                 self._session = s if s is not None and "cloudmusic" in aid else None
+                if s is not None and "cloudmusic" in aid:
+                    ne = dict(ne, playing=smtc_playing)
                 await self._publish_netease(ne)
                 return
         self._session = s
@@ -263,14 +277,27 @@ class MediaService(QtCore.QObject):
         except Exception:  # noqa: BLE001
             pass
 
+        key = (app_id, title, artist, album)
+        # 网易云等播放器通过 SMTC 上报时可能不提供进度（pos=0, dur=0），用本地计时器平滑推进供歌词同步
+        now_m = time.monotonic()
+        if dur <= 0 and pos <= 0 and title:
+            ck = self._smtc_clock
+            if ck["key"] != key:
+                ck["key"], ck["pos"], ck["stamp"] = key, 0.0, now_m
+            else:
+                if playing:
+                    ck["pos"] += max(0.0, now_m - ck["stamp"])
+                ck["stamp"] = now_m
+            pos = ck["pos"]
+        else:
+            self._smtc_clock = {"key": key, "pos": pos, "stamp": now_m}
+
         st = {
             "has_session": True, "app_id": app_id, "app_name": friendly_name(app_id),
             "title": title, "artist": artist, "album": album, "playing": playing,
-            "position": pos, "duration": dur, "stamp": time.monotonic(),
+            "position": pos, "duration": dur, "stamp": now_m,
             "can_prev": can_prev, "can_next": can_next, "song_id": "", "source": "smtc",
         }
-
-        key = (app_id, title, artist, album)
         if key != self._track_key:
             self._track_key = key
             self._cover_tries = 0
@@ -378,11 +405,22 @@ class MediaService(QtCore.QObject):
         self._submit(lambda s: s.try_skip_previous_async(), VK_MEDIA_PREV)
 
     def seek(self, seconds: float):
+        sec = max(0.0, float(seconds))
+        # 先同步更新本地 SMTC 计时器与当前状态，保证不支持远程 seek 的播放器（如网易云 SMTC）也能即时校准歌词进度条
+        now_m = time.monotonic()
+        if self._smtc_clock.get("key") is not None:
+            self._smtc_clock["pos"] = sec
+            self._smtc_clock["stamp"] = now_m
+        if self.state.get("has_session"):
+            st = dict(self.state, position=sec, stamp=now_m)
+            self.state = st
+            self.changed.emit(dict(st))
+
         def go(s):
             start = 0.0
             try:
                 start = _secs(s.get_timeline_properties().start_time)
             except Exception:  # noqa: BLE001
                 pass
-            return s.try_change_playback_position_async(int((max(0.0, seconds) + start) * 1e7))
+            return s.try_change_playback_position_async(int((sec + start) * 1e7))
         self._submit(go)

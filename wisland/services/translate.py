@@ -27,16 +27,18 @@ HISTORY_MAX = 30
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 TOTAL_DEADLINE_S = 60.0
 
+GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+
 SYSTEM_PROMPT = (
-    "你是专业的日译中翻译。把用户给出的文本翻译成简体中文。\n"
+    "你是专业的日语/英语译中翻译。把用户给出的文本翻译成简体中文。\n"
     "要求：\n"
     "1. 只输出译文，不加解释、原文、引号或任何前后缀。\n"
     "2. 译文自然、简洁，符合中文表达习惯；保留原文的语气、情绪、敬语层次、时态、否定和疑问。\n"
     "3. 保留原文的段落与换行结构；专有名词、作品名、人名使用中文圈通行译法，没有通行译法时音译或保留原文。\n"
     "4. 网络用语与俚语按语境意译（如 草→笑死，エモい→戳心，推し→本命，やばい 按褒贬译为「绝了/不妙」）。\n"
     "5. 原文省略主语时不擅自补出；句子没说完时保留未完成的语气。\n"
-    "6. 如果输入不是日语，也照样翻译成简体中文。\n"
-    "7. 如果输入只是一个日语单词或短词组：第一行给出中文释义；第二行写「读音：假名」并附一句简短的补充释义（词性或用法）。"
+    "6. 如果输入是英语或其他外语，也照样翻译成自然地道的简体中文。\n"
+    "7. 如果输入只是一个日语或英语单词/短词组：第一行给出中文释义；第二行写「读音：假名/音标」并附一句简短的补充释义。"
 )
 
 
@@ -89,6 +91,11 @@ class TranslateService(QtCore.QObject):
 
     # ---------- settings ----------
     def _settings(self) -> tuple[str, str, str]:
+        gkey = str(cfg.get("usage.gemini_api_key") or cfg.get("translate.gemini_api_key")
+                   or os.getenv("GEMINI_API_KEY") or "").strip()
+        if gkey:
+            gmodel = str(cfg.get("translate.gemini_model") or "gemini-2.5-flash").strip()
+            return gkey, GEMINI_OPENAI_BASE, gmodel
         key = str(cfg.get("translate.api_key") or "").strip()
         base = str(cfg.get("translate.base_url") or "").strip()
         model = str(cfg.get("translate.model") or "").strip()
@@ -122,7 +129,8 @@ class TranslateService(QtCore.QObject):
         return bool(self._settings()[0])
 
     def balance(self) -> str:
-        key, base, _ = self._settings()
+        key = str(cfg.get("translate.api_key") or "").strip()
+        base = (str(cfg.get("translate.base_url") or "").strip() or DEFAULT_BASE_URL).rstrip("/")
         return balance_text(key, base)
 
     def _http(self) -> httpx.Client:
@@ -163,12 +171,12 @@ class TranslateService(QtCore.QObject):
                 "model": model,
                 "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                              {"role": "user", "content": text}],
-                "temperature": 1.0,
-                "thinking": {"type": "disabled"},
+                "temperature": 0.7 if "googleapis.com" in base else 1.0,
                 "max_tokens": max(256, min(4000, len(text) * 3 + 200)),
                 "stream": True,
             }
             if base in (DEFAULT_BASE_URL, DEFAULT_BASE_URL + "/v1"):
+                payload["thinking"] = {"type": "disabled"}
                 payload["stream_options"] = {"include_usage": True}
             deadline = time.monotonic() + TOTAL_DEADLINE_S
             parts: list[str] = []

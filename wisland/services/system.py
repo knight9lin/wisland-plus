@@ -48,9 +48,56 @@ except Exception:  # noqa: BLE001
     _BtAdapter = None
 
 
+_PS_HOTSPOT_QUERY = (
+    "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+    "$null=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]; "
+    "$null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]; "
+    "$p=[Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile(); "
+    "if($p){$m=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p); "
+    "$c=$m.GetCurrentAccessPointConfiguration(); "
+    "Write-Output ('STATE='+$m.TetheringOperationalState+'|SSID='+$c.Ssid)} "
+    "else{Write-Output 'STATE=Unavailable|SSID='}"
+)
+
+
+def _ps_hotspot_toggle(on: bool) -> str:
+    method = "StartTetheringAsync" if on else "StopTetheringAsync"
+    return (
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+        "$at=([System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object{"
+        "$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
+        "$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0]; "
+        "$null=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]; "
+        "$null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]; "
+        "$null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]; "
+        "$p=[Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile(); "
+        f"if($p){{$m=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p); "
+        f"$t=$at.MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]).Invoke($null,@($m.{method}())); "
+        "$t.Wait(8000)|Out-Null}"
+    )
+
+
+def _query_hotspot() -> tuple[bool, str, bool]:
+    """返回 (on, ssid, available)。"""
+    try:
+        r = run_hidden(["powershell", "-NoProfile", "-Command", _PS_HOTSPOT_QUERY], timeout=8)
+        out = _decode(r.stdout).strip()
+        for line in out.splitlines():
+            if line.startswith("STATE=") and "|SSID=" in line:
+                a, b = line.split("|SSID=", 1)
+                state = a.split("=", 1)[1].strip().lower()
+                ssid = b.strip()
+                if state == "unavailable":
+                    return False, "", False
+                return state == "on", ssid, True
+    except Exception:  # noqa: BLE001
+        pass
+    return False, "", False
+
+
 class RadioService(QtCore.QObject):
     """changed(dict): {wifi_on, wifi_ssid, wifi_signal(int % 或 None), bt_on,
-    wifi_available, bt_available}"""
+    wifi_available, bt_available, hotspot_on, hotspot_ssid, hotspot_available}"""
 
     changed = QtCore.Signal(dict)
     # 只读开关状态（Radio API，开销很小）；控制页打开时会立即刷新一次
@@ -60,7 +107,8 @@ class RadioService(QtCore.QObject):
         super().__init__(parent)
         ui(lambda: None)
         self.state: dict = {"wifi_on": False, "wifi_ssid": "", "wifi_signal": None,
-                            "bt_on": False, "wifi_available": False, "bt_available": False}
+                            "bt_on": False, "wifi_available": False, "bt_available": False,
+                            "hotspot_on": False, "hotspot_ssid": "", "hotspot_available": False}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -153,6 +201,10 @@ class RadioService(QtCore.QObject):
             traceback.print_exc()
         # 不再调用 netsh wlan 读取 Wi-Fi 名称：Windows 11 24H2 起它算作「访问位置」，
         # 每次轮询任务栏都会闪位置图标。
+        hs_on, hs_ssid, hs_avail = await asyncio.to_thread(_query_hotspot)
+        st["hotspot_on"] = hs_on
+        st["hotspot_ssid"] = hs_ssid
+        st["hotspot_available"] = hs_avail
         self.state = st
         if st != self._last_emit:
             self._last_emit = dict(st)
@@ -186,6 +238,25 @@ class RadioService(QtCore.QObject):
         if _Radio is not None:
             self._set(int(_RK.BLUETOOTH), bool(on))
 
+    def set_hotspot(self, on: bool):
+        loop = self._loop
+        if loop is None:
+            return
+
+        async def go():
+            try:
+                await asyncio.to_thread(
+                    run_hidden, ["powershell", "-NoProfile", "-Command", _ps_hotspot_toggle(bool(on))], 10)
+                await asyncio.sleep(0.6)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+            if self._wake:
+                self._wake.set()
+        try:
+            asyncio.run_coroutine_threadsafe(go(), loop)
+        except RuntimeError:
+            pass
+
 
 # ======================================================================
 # 窗口
@@ -200,6 +271,7 @@ WS_VISIBLE = 0x10000000
 WS_MAXIMIZE, WS_CAPTION = 0x01000000, 0x00C00000
 WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = 0x80, 0x40000, 0x08000000
 GW_OWNER = 4
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 WM_GETICON, WM_CLOSE = 0x007F, 0x0010
 ICON_SMALL, ICON_BIG, ICON_SMALL2 = 0, 1, 2
@@ -255,6 +327,10 @@ _u32.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
 _u32.IsWindowVisible.argtypes = [W.HWND]
 _u32.IsWindow.argtypes = [W.HWND]
 _u32.IsIconic.argtypes = [W.HWND]
+_u32.IsZoomed.argtypes = [W.HWND]
+_u32.IsZoomed.restype = W.BOOL
+_u32.FindWindowExW.argtypes = [W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR]
+_u32.FindWindowExW.restype = W.HWND
 _u32.ShowWindow.argtypes = [W.HWND, ctypes.c_int]
 _u32.SetForegroundWindow.argtypes = [W.HWND]
 _u32.BringWindowToTop.argtypes = [W.HWND]
@@ -540,11 +616,11 @@ class WindowService(QtCore.QObject):
                 continue
         return None
 
-    def find_hidden_main_window(self, exe: str, titles: list[str]) -> int | None:
-        """托盘里的应用：主窗口只是被隐藏了。按标题在该进程的顶层窗口里找（包括不可见的）。"""
+    def find_hidden_main_window(self, exe: str, titles: list[str] | None = None) -> int | None:
+        """托盘里的应用：主窗口只是被隐藏了。按标题（或省略标题时按最大主窗口）在该进程的顶层窗口里找。"""
         exe = os.path.basename(exe or "").lower()
-        want = [t.lower() for t in titles or []]
-        if not exe or not want:
+        want = [t.lower() for t in (titles or []) if t]
+        if not exe:
             return None
         hwnds: list[int] = []
 
@@ -560,19 +636,25 @@ class WindowService(QtCore.QObject):
             try:
                 if _u32.GetWindow(h, 4):              # 有 owner 的不是主窗口
                     continue
-                title = _title(h).strip().lower()
-                if title not in want:
-                    continue
+                if want:
+                    title = _title(h).strip().lower()
+                    if title not in want:
+                        continue
                 name = os.path.basename(self._exe_for(_pid(h))).lower()
                 if name != exe:
                     continue
                 r = W.RECT()
                 _u32.GetWindowRect(h, ctypes.byref(r))
-                area = (r.right - r.left) * (r.bottom - r.top)
-                if area < 200 * 200:
+                area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
+                title_s = _title(h).strip()
+                cls_s = _class(h)
+                # 最小化到托盘的窗口 GetWindowRect 常为 0x0 或 160x28，放行带标题或典型主窗类名的窗口
+                is_known_main = cls_s in ("Chrome_WidgetWin_1", "WeChatMainWndForPC", "TXGuiFoundation", "OrpheusBrowserHost")
+                if area < 200 * 200 and not (is_known_main or (_u32.IsIconic(h) and title_s)):
                     continue
-                if best is None or area > best[1]:
-                    best = (int(h), area)
+                score = area + (10_000_000 if is_known_main else 0) + (500_000 if title_s else 0)
+                if best is None or score > best[1]:
+                    best = (int(h), score)
             except Exception:  # noqa: BLE001
                 continue
         return best[0] if best else None
@@ -597,6 +679,8 @@ class WindowService(QtCore.QObject):
             _u32.ShowWindow(hwnd, SW_SHOW)
             if _u32.IsIconic(hwnd):
                 _u32.ShowWindow(hwnd, SW_RESTORE)
+            if not _u32.IsWindowVisible(hwnd):
+                return False
             return self.activate(hwnd)
         except Exception:  # noqa: BLE001
             return False
@@ -605,6 +689,9 @@ class WindowService(QtCore.QObject):
         h = self.find_app_window(exe)
         if h and self.activate(h):
             return True
+        hh = self.find_hidden_main_window(exe)
+        if hh and self.show_hidden(hh):
+            return True
         from wisland.core.config import cfg
         hk = (cfg.get("apps.restore_hotkey") or {}).get(exe.lower())
         if hk and self._process_running(exe) and send_hotkey(hk):
@@ -612,14 +699,43 @@ class WindowService(QtCore.QObject):
             return True
         return False
 
+    def _is_elevated_process(self, exe: str) -> bool:
+        """检查目标进程是否以管理员（高权限）运行：普通权限 OpenProcess(PROCESS_VM_READ) 会被拒绝。"""
+        import psutil
+        exe_l = exe.lower()
+        for p in psutil.process_iter(["pid", "name"]):
+            if (p.info["name"] or "").lower() != exe_l:
+                continue
+            h = _k32.OpenProcess(0x0010, False, p.info["pid"])  # PROCESS_VM_READ
+            if h:
+                _k32.CloseHandle(h)
+                return False
+            return True
+        return False
+
     def open_or_focus(self, path: str, exe: str | None = None, args=None) -> str:
-        """应用已打开 -> 切到它的窗口；否则启动。返回 "focused" / "launched" / "failed"。"""
+        """应用已打开 -> 切到它的窗口（含托盘隐藏窗口）；否则通过 ShellExecute 唤起/启动单实例应用。"""
         exe = exe or (os.path.basename(path) if str(path).lower().endswith(".exe") else "")
         if exe and self.restore_running(exe):
             return "focused"
         if args and isinstance(args, str):
             args = args.split()
-        return "launched" if launch(path, list(args or [])) else "failed"
+        arg_list = list(args or [])
+        # 无参数时优先用 os.startfile (ShellExecuteW "open")，可正确触发 Electron/Qt/Steam/WeGame 等单实例托盘唤醒
+        if not arg_list and path:
+            try:
+                os.startfile(path)  # noqa: S606
+                return "launched"
+            except OSError as e:
+                if getattr(e, "winerror", 0) == 740:
+                    try:
+                        os.startfile(path, "runas")  # noqa: S606
+                        return "launched"
+                    except Exception:  # noqa: BLE001
+                        return "failed"
+            except Exception:  # noqa: BLE001
+                pass
+        return "launched" if launch(path, arg_list) else "failed"
 
     def close(self, hwnd: int) -> bool:
         try:
@@ -652,6 +768,82 @@ class WindowService(QtCore.QObject):
                 return False
             m = mi.rcMonitor
             return r.left <= m.left and r.top <= m.top and r.right >= m.right and r.bottom >= m.bottom
+        except Exception:  # noqa: BLE001
+            return False
+
+    def should_hide_island(self, own_hwnd=None) -> bool:
+        """当前显示器上是否有全屏或最大化窗口（含浏览器网页最大化、应用最大化、视频/游戏全屏）遮挡桌面。
+        仅隐藏灵动岛显示，不关闭程序；回到桌面（Win+D / 最小化 / 还原为小窗口）时恢复显示。"""
+        try:
+            island_hm = _u32.MonitorFromWindow(int(own_hwnd), MONITOR_DEFAULTTONEAREST) if own_hwnd else 0
+            fg = _u32.GetForegroundWindow() or 0
+            shell_win = _u32.GetShellWindow() or 0
+            if fg and (fg == shell_win or _class(fg) in ("Progman", "WorkerW", "SHELLDLL_DefView", "SysListView32")):
+                return False
+
+            ignore_classes = _SHELL_CLASSES | {
+                "#32768", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland",
+                "Xaml_WindowedPopupClass", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow",
+                "TaskListThumbnailWnd", "ControlCenterWindow",
+            }
+            found = False
+
+            def cb(h, _lp):
+                nonlocal found
+                cls = _class(h)
+                if cls in ("Progman", "WorkerW"):
+                    if h == shell_win or _u32.FindWindowExW(h, None, "SHELLDLL_DefView", None):
+                        return False  # 已到达桌面图标层，其下方的窗口已被“显示桌面”遮住
+                    return True
+                if cls in ignore_classes:
+                    return True
+                if own_hwnd and int(h) == int(own_hwnd):
+                    return True
+                if not _u32.IsWindowVisible(h) or _u32.IsIconic(h):
+                    return True
+                ex = _u32.GetWindowLongPtrW(h, GWL_EXSTYLE)
+                if ex & 0x00000020:  # WS_EX_TRANSPARENT 鼠标穿透悬浮层
+                    return True
+                if (ex & WS_EX_TOOLWINDOW) and not (ex & WS_EX_APPWINDOW):
+                    return True
+                if (ex & WS_EX_NOACTIVATE) and not (ex & WS_EX_APPWINDOW):
+                    return True
+                if _cloaked(h):
+                    return True
+                pid = _pid(h)
+                if pid == self._own_pid:
+                    return True
+                if h != fg and _u32.GetWindowTextLengthW(h) == 0:
+                    return True
+                exe = os.path.basename(self._exe_for(pid) or "").lower()
+                if exe in ("cleardesk.exe", "translucenttb.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "shellexperiencehost.exe"):
+                    return True
+                hm = _u32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+                if island_hm and hm and hm != island_hm:
+                    return True
+                style = _u32.GetWindowLongPtrW(h, GWL_STYLE)
+                if _u32.IsZoomed(h) or (style & WS_MAXIMIZE):
+                    found = True
+                    return False
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if not hm or not _u32.GetMonitorInfoW(hm, ctypes.byref(mi)):
+                    return True
+                r = W.RECT()
+                if _dwm.DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(r), ctypes.sizeof(W.RECT)) != 0:
+                    if not _u32.GetWindowRect(h, ctypes.byref(r)):
+                        return True
+                m, w = mi.rcMonitor, mi.rcWork
+                covers_mon = r.left <= m.left + 2 and r.top <= m.top + 2 and r.right >= m.right - 2 and r.bottom >= m.bottom - 2
+                covers_work = (w.right - w.left > 0 and w.bottom - w.top > 0
+                               and r.left <= w.left + 2 and r.top <= w.top + 2 and r.right >= w.right - 2 and r.bottom >= w.bottom - 2)
+                if covers_mon or covers_work:
+                    found = True
+                    return False
+                return True
+
+            _u32.EnumWindows(_WNDENUMPROC(cb), 0)
+            return found
         except Exception:  # noqa: BLE001
             return False
 
@@ -891,3 +1083,126 @@ class PerfService(QtCore.QObject):
         key = "mem" if by == "mem" else "cpu"
         rows.sort(key=lambda r: r[key], reverse=True)
         return rows[:n]
+
+
+# ======================================================================
+# 轻量硬件状态快照（供主页底部状态条 & 控制页硬件卡片使用，后台调用）
+# ======================================================================
+_HW_STATE = {
+    "last_t": 0.0,
+    "wh": 0.0,
+    "day": "",
+    "bt_t": 0.0,
+    "mouse_bat": None,
+    "kbd_bat": None,
+    "cpu_primed": False,
+}
+
+
+def _query_bt_peripherals() -> tuple[int | None, int | None]:
+    """低频查询 Windows 蓝牙鼠标 / 键盘电量（0..100 或 None）。"""
+    ps = (
+        "Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue | ForEach-Object { "
+        "$p = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2' -ErrorAction SilentlyContinue; "
+        "if ($p -and $null -ne $p.Data) { Write-Output ($_.FriendlyName + '|' + $p.Data) } }"
+    )
+    mouse = kbd = None
+    try:
+        r = run_hidden(["powershell", "-NoProfile", "-Command", ps], timeout=6)
+        for ln in _decode(r.stdout).splitlines():
+            if "|" not in ln:
+                continue
+            name, val = ln.rsplit("|", 1)
+            try:
+                pct = int(val.strip())
+            except ValueError:
+                continue
+            if not (0 <= pct <= 100):
+                continue
+            low = name.lower()
+            if mouse is None and any(k in low for k in ("mouse", "鼠标", "mx ", "viper", "g pro", "deathadder", "basilisk", "superlight")):
+                mouse = pct
+            elif kbd is None and any(k in low for k in ("keyboard", "键盘", "kbd", "keychron", "hhkb", "nuphy")):
+                kbd = pct
+    except Exception:  # noqa: BLE001
+        pass
+    return mouse, kbd
+
+
+def sample_hw_snapshot() -> dict:
+    """后台线程调用：返回 CPU / 内存 / GPU / 功耗 / 电费 / 外设电量预留。"""
+    import psutil
+    if not _HW_STATE["cpu_primed"]:
+        psutil.cpu_percent(None)
+        _HW_STATE["cpu_primed"] = True
+    cpu = round(psutil.cpu_percent(None))
+    vm = psutil.virtual_memory()
+    mem = round(vm.percent)
+
+    gpu_util = gpu_temp = gpu_power = gpu_mem_used = gpu_mem_total = gpu_clock = None
+    try:
+        r = run_hidden([
+            "nvidia-smi",
+            "--query-gpu=utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total,clocks.gr",
+            "--format=csv,noheader,nounits",
+        ], timeout=3)
+        if r.returncode == 0:
+            line = _decode(r.stdout).strip().splitlines()[0]
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 6:
+                gpu_util = round(float(parts[0]))
+                gpu_temp = round(float(parts[1]))
+                gpu_power = float(parts[2])
+                gpu_mem_used = round(float(parts[3]))
+                gpu_mem_total = round(float(parts[4]))
+                gpu_clock = round(float(parts[5]))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 整机估算功耗与今日电费（按 0.60 元/度）
+    est_w = round((gpu_power or 0.0) + 12.0 + cpu * 0.45)
+    now = time.monotonic()
+    today = time.strftime("%Y-%m-%d")
+    if _HW_STATE["day"] != today:
+        _HW_STATE["day"] = today
+        _HW_STATE["wh"] = 0.0
+        _HW_STATE["last_t"] = now
+    elif _HW_STATE["last_t"] > 0:
+        dt = min(30.0, max(0.0, now - _HW_STATE["last_t"]))
+        _HW_STATE["wh"] += est_w * (dt / 3600.0)
+        _HW_STATE["last_t"] = now
+    else:
+        _HW_STATE["last_t"] = now
+    cost = (_HW_STATE["wh"] / 1000.0) * 0.60
+
+    # 每 60 秒低频查询一次蓝牙鼠键电量（预留槽位，换无线蓝牙外设后自动生效）
+    if now - _HW_STATE["bt_t"] > 60.0:
+        _HW_STATE["bt_t"] = now
+        _HW_STATE["mouse_bat"], _HW_STATE["kbd_bat"] = _query_bt_peripherals()
+
+    bat = None
+    plugged = None
+    try:
+        b = psutil.sensors_battery()
+        if b is not None:
+            bat = round(b.percent)
+            plugged = bool(b.power_plugged)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "cpu": cpu,
+        "mem": mem,
+        "gpu": gpu_util,
+        "gpu_temp": gpu_temp,
+        "gpu_power": gpu_power,
+        "gpu_mem_used": gpu_mem_used,
+        "gpu_mem_total": gpu_mem_total,
+        "gpu_clock": gpu_clock,
+        "power_w": est_w,
+        "cost_rmb": cost,
+        "mouse_bat": _HW_STATE["mouse_bat"],
+        "kbd_bat": _HW_STATE["kbd_bat"],
+        "battery": bat,
+        "plugged": plugged,
+    }

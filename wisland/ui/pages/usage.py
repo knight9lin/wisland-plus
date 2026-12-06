@@ -7,14 +7,15 @@ import httpx
 from PySide6 import QtCore, QtWidgets
 
 from ...core.bg import run_bg
-from ...services.usage import codex_limits, latest_session_tokens, token_totals
+from ...services.usage import (active_agents_summary, gemini_account_status, gemini_local_summary,
+                               gpt_account_status, gpt_local_summary, relay_balance_summary, token_totals)
 from ..theme import G, W, theme, ui_font
 from ..widgets import Card, IconButton, Label, ScrollArea, hbox, vbox
 from .base import Page
 
 
 class UsagePage(Page):
-    key, glyph, title, height = "usage", G.PULSE, "用量", 330
+    key, glyph, title, height = "usage", G.PULSE, "用量", 340
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -26,19 +27,26 @@ class UsagePage(Page):
         self.fields = {}
         scroll = ScrollArea()
         cards = []
-        for provider, keys in (("DeepSeek", ("tokens", "balance")), ("Codex", ("session", "limits"))):
+        providers = (
+            ("用机时长", ("screentime",)),
+            ("GPT / Codex", ("gpt_account", "gpt_local")),
+            ("Gemini", ("gemini_account", "gemini_local")),
+            ("DeepSeek", ("balance", "tokens")),
+            ("Agent / 中转站", ("agents", "relays")),
+        )
+        for provider, keys in providers:
             card = Card(radius=14)
             labels = []
             for key in keys:
                 label = QtWidgets.QLabel("读取中…")
                 label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
                 label.setWordWrap(True)
-                label.setFont(ui_font(13))
+                label.setFont(ui_font(12.5))
                 self.fields[key] = label
                 labels.append(label)
-            card.setLayout(vbox(Label(provider, 15, W.DemiBold), *labels, spacing=5, margins=(14, 10, 14, 10)))
+            card.setLayout(vbox(Label(provider, 14.5, W.DemiBold), *labels, spacing=5, margins=(14, 10, 14, 10)))
             cards.append(card)
-        scroll.inner.setLayout(vbox(*cards, None))
+        scroll.inner.setLayout(vbox(*cards, None, spacing=8))
         self.setLayout(vbox(hbox(None, self.status, self.refresh_btn), (scroll, 1)))
         theme.changed.connect(self._style)
         self._style()
@@ -59,11 +67,17 @@ class UsagePage(Page):
             inputs, outputs = token_totals()
             return f"Wisland 已记录 {inputs + outputs:,} tokens · 输入 {inputs:,} · 输出 {outputs:,}"
 
-        def session():
-            count = latest_session_tokens()
-            return "最近本机会话暂无 token 记录" if count is None else f"最近本机会话累计 {count:,} tokens"
-
-        jobs = {"tokens": tokens, "balance": self.ctx.translate.balance, "session": session, "limits": codex_limits}
+        jobs = {
+            "screentime": (lambda: self.ctx.screentime.summary_text() if hasattr(self.ctx, "screentime") else "未启用"),
+            "gpt_account": gpt_account_status,
+            "gpt_local": gpt_local_summary,
+            "gemini_account": gemini_account_status,
+            "gemini_local": gemini_local_summary,
+            "balance": self.ctx.translate.balance,
+            "tokens": tokens,
+            "agents": active_agents_summary,
+            "relays": relay_balance_summary,
+        }
         self.pending = len(jobs)
         self.refresh_btn.setEnabled(False)
         self.status.setText("正在刷新…")
@@ -75,12 +89,17 @@ class UsagePage(Page):
         if isinstance(exc, httpx.HTTPStatusError):
             code = exc.response.status_code
             message = "请检查 DeepSeek API Key" if code == 401 else f"余额查询失败（HTTP {code}）"
-        elif key == "limits" and isinstance(exc, RuntimeError):
+        elif isinstance(exc, RuntimeError):
             message = str(exc)
         else:
-            message = {"tokens": "本地用量记录读取失败", "session": "本机会话记录读取失败",
-                       "limits": "无法读取 Codex 额度，请检查 CLI 和登录状态",
-                       "balance": "无法读取余额，请检查网络后刷新"}[key]
+            message = {
+                "gpt_account": "无法读取 GPT / Codex 账号额度",
+                "gpt_local": "GPT 本机记录读取失败",
+                "gemini_account": "无法读取 Gemini 账号状态",
+                "gemini_local": "Gemini 本机记录读取失败",
+                "tokens": "本地用量记录读取失败",
+                "balance": "无法读取余额，请检查网络后刷新",
+            }.get(key, "读取失败")
         self._done(key, message)
 
     def _done(self, key, value):

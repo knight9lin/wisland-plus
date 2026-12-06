@@ -44,7 +44,7 @@ class Hoverable(QtWidgets.QWidget, Themed):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._hover = Spring(0, 420, 1.0, 0.01)
         self._press = Spring(0, 600, 0.7, 0.01)
-        self._timer = QtCore.QTimer(self, interval=16, timeout=self._tick)
+        self._timer = QtCore.QTimer(self, interval=8, timeout=self._tick)
         self._last = time.perf_counter()
         self._hook_theme()
 
@@ -259,7 +259,7 @@ class Slider(QtWidgets.QWidget, Themed):
         self.label = ""
         self.setFixedHeight(height)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._t = QtCore.QTimer(self, interval=16, timeout=self._tick)
+        self._t = QtCore.QTimer(self, interval=8, timeout=self._tick)
         self._last = time.perf_counter()
         self._hook_theme()
 
@@ -364,7 +364,7 @@ class Tile(Hoverable):
             self._kick()
 
     def _tick(self):
-        self.on_spring.step(0.016)
+        self.on_spring.step(0.008)
         super()._tick()
         if not self.on_spring.rest and not self._timer.isActive():
             self._timer.start()
@@ -428,7 +428,7 @@ class Segmented(QtWidgets.QWidget, Themed):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         fm = QtGui.QFontMetrics(ui_font(12, W.Medium))
         self.setMinimumWidth(sum(fm.horizontalAdvance(t) + 24 for t in items))
-        self._t = QtCore.QTimer(self, interval=16, timeout=self._tick)
+        self._t = QtCore.QTimer(self, interval=8, timeout=self._tick)
         self._hook_theme()
 
     def set_index(self, i: int, emit: bool = False):
@@ -441,7 +441,7 @@ class Segmented(QtWidgets.QWidget, Themed):
                 self.changed.emit(i)
 
     def _tick(self):
-        self.pos_.step(0.016)
+        self.pos_.step(0.008)
         self.update()
         if self.pos_.rest:
             self._t.stop()

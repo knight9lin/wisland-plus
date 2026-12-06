@@ -19,10 +19,57 @@ from wisland.core.config import cfg, expand
 # ======================================================================
 # 音量
 # ======================================================================
+_APP_NAMES = {
+    "cloudmusic.exe": "网易云音乐",
+    "qqmusic.exe": "QQ音乐",
+    "kugou.exe": "酷狗音乐",
+    "kuwo.exe": "酷我音乐",
+    "weixin.exe": "微信",
+    "wechat.exe": "微信",
+    "qq.exe": "QQ",
+    "msedge.exe": "Edge",
+    "chrome.exe": "Chrome",
+    "firefox.exe": "Firefox",
+    "potplayermini64.exe": "PotPlayer",
+    "potplayermini.exe": "PotPlayer",
+    "vlc.exe": "VLC",
+    "spotify.exe": "Spotify",
+    "discord.exe": "Discord",
+}
+
+
+def _policy_config():
+    import comtypes
+    from comtypes import COMMETHOD, GUID, IUnknown
+
+    class _IPolicyConfig(IUnknown):
+        _iid_ = GUID("{f8679f50-850a-41cf-9c72-430f290290c8}")
+        _methods_ = [
+            COMMETHOD([], ctypes.HRESULT, "GetMixFormat"),
+            COMMETHOD([], ctypes.HRESULT, "GetDeviceFormat"),
+            COMMETHOD([], ctypes.HRESULT, "ResetDeviceFormat"),
+            COMMETHOD([], ctypes.HRESULT, "SetDeviceFormat"),
+            COMMETHOD([], ctypes.HRESULT, "GetProcessingPeriod"),
+            COMMETHOD([], ctypes.HRESULT, "SetProcessingPeriod"),
+            COMMETHOD([], ctypes.HRESULT, "GetShareMode"),
+            COMMETHOD([], ctypes.HRESULT, "SetShareMode"),
+            COMMETHOD([], ctypes.HRESULT, "GetPropertyValue"),
+            COMMETHOD([], ctypes.HRESULT, "SetPropertyValue"),
+            COMMETHOD([], ctypes.HRESULT, "SetDefaultEndpoint",
+                      (["in"], ctypes.c_wchar_p, "wszDeviceId"),
+                      (["in"], ctypes.c_int, "role")),
+            COMMETHOD([], ctypes.HRESULT, "SetEndpointVisibility"),
+        ]
+
+    return comtypes.CoCreateInstance(
+        GUID("{870af99c-171d-4f9e-af0d-e63df40c2bc9}"), _IPolicyConfig, comtypes.CLSCTX_ALL)
+
+
 class AudioService(QtCore.QObject):
-    """默认播放设备的主音量。所有 COM 调用只在主线程。"""
+    """默认播放设备的主音量、输出设备切换、应用音量合成器。所有 COM 调用只在主线程。"""
 
     volume_changed = QtCore.Signal(float, bool)   # (0..1, muted)
+    output_changed = QtCore.Signal(str, str)      # (device_id, friendly_name)
 
     POLL_MS = 250
     DEVICE_CHECK_S = 3.0
@@ -31,15 +78,28 @@ class AudioService(QtCore.QObject):
         super().__init__(parent)
         self._enum = None
         self._dev_id = None
+        self._dev_name = ""
         self._vol = None      # IAudioEndpointVolume
         self._meter = None    # IAudioMeterInformation
         self._last = None     # (volume, muted)
         self._last_dev_check = 0.0
+        self._own_pid = os.getpid()
+        self._app_vols: dict[str, list] = {}
+        self._app_state: dict[str, tuple[float, bool]] = {}
+        self._pid_cache: dict[int, tuple[str, str]] = {}
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(self.POLL_MS)
         self._timer.timeout.connect(self._poll)
 
     # ---------------- 设备 ----------------
+    def _friendly_name(self, dev) -> str:
+        try:
+            from pycaw.pycaw import AudioUtilities
+            d = AudioUtilities.CreateDevice(dev)
+            return (getattr(d, "FriendlyName", "") or "").strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
     def _acquire(self) -> bool:
         try:
             import comtypes
@@ -53,7 +113,9 @@ class AudioService(QtCore.QObject):
                 self._enum = comtypes.CoCreateInstance(
                     CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
             dev = self._enum.GetDefaultAudioEndpoint(0, 1)   # eRender, eMultimedia
+            old_id = self._dev_id
             self._dev_id = dev.GetId()
+            self._dev_name = self._friendly_name(dev)
             self._vol = dev.Activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None) \
                 .QueryInterface(IAudioEndpointVolume)
             try:
@@ -62,11 +124,14 @@ class AudioService(QtCore.QObject):
             except Exception:  # noqa: BLE001
                 self._meter = None
             self._last_dev_check = time.monotonic()
+            if self._dev_id != old_id:
+                self.output_changed.emit(self._dev_id or "", self._dev_name)
             return True
         except Exception:  # noqa: BLE001
             # 没有播放设备时会走到这里
             self._vol = self._meter = None
             self._dev_id = None
+            self._dev_name = ""
             self._last_dev_check = time.monotonic()
             return False
 
@@ -166,6 +231,147 @@ class AudioService(QtCore.QObject):
             self._meter = None
             self._vol = None
             return 0.0
+
+    # ---------------- 输出设备切换 ----------------
+    def current_output(self) -> tuple[str, str]:
+        if self._dev_id is None:
+            self._acquire()
+        return self._dev_id or "", self._dev_name
+
+    def list_outputs(self) -> list[dict]:
+        """返回所有处于活动状态的播放设备：[{id, name, active}]。"""
+        out = []
+        try:
+            if self._enum is None:
+                self._acquire()
+            if self._enum is None:
+                return out
+            coll = self._enum.EnumAudioEndpoints(0, 1)  # eRender, DEVICE_STATE_ACTIVE
+            n = coll.GetCount()
+            for i in range(n):
+                dev = coll.Item(i)
+                did = dev.GetId()
+                name = self._friendly_name(dev) or did
+                out.append({"id": did, "name": name, "active": did == self._dev_id})
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        return out
+
+    def set_output(self, dev_id: str) -> bool:
+        """切换默认音频输出设备（Console / Multimedia / Communications）。"""
+        if not dev_id:
+            return False
+        try:
+            pc = _policy_config()
+            for role in (0, 1, 2):
+                pc.SetDefaultEndpoint(dev_id, role)
+            self._dev_id = None
+            self._vol = self._meter = None
+            self._acquire()
+            self._notify_soon()
+            return True
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return False
+
+    # ---------------- 应用音量合成器 ----------------
+    def list_sessions(self) -> list[dict]:
+        """列出当前正在发声/已注册音频会话的应用（按进程名合并），并缓存 COM 句柄避免拖动卡顿。"""
+        grouped: dict[str, dict] = {}
+        vols: dict[str, list] = {}
+        try:
+            from pycaw.pycaw import AudioUtilities
+            for s in AudioUtilities.GetAllSessions():
+                proc = getattr(s, "Process", None)
+                if proc is None:
+                    continue
+                pid = int(getattr(s, "ProcessId", 0) or 0)
+                if not pid or pid == self._own_pid:
+                    continue
+                cached = self._pid_cache.get(pid)
+                if cached is not None:
+                    exe_name, exe_path = cached
+                else:
+                    try:
+                        exe_name = proc.name() or ""
+                        exe_path = ""
+                        try:
+                            exe_path = proc.exe() or ""
+                        except Exception:  # noqa: BLE001
+                            pass
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if len(self._pid_cache) > 256:
+                        self._pid_cache.clear()
+                    self._pid_cache[pid] = (exe_name, exe_path)
+                if not exe_name:
+                    continue
+                key = exe_name.lower()
+                try:
+                    sv = s.SimpleAudioVolume
+                    vol = float(sv.GetMasterVolume())
+                    muted = bool(sv.GetMute())
+                except Exception:  # noqa: BLE001
+                    continue
+                vols.setdefault(key, []).append(sv)
+                active = int(getattr(s, "State", 0) or 0) == 1  # AudioSessionStateActive
+                if key not in grouped:
+                    disp = _APP_NAMES.get(key) or (exe_name[:-4] if key.endswith(".exe") else exe_name)
+                    grouped[key] = {"key": key, "name": disp, "exe": exe_path, "pid": pid,
+                                    "volume": vol, "muted": muted, "active": active}
+                else:
+                    g = grouped[key]
+                    if active and not g["active"]:
+                        g["active"] = True
+                        g["volume"] = vol
+                        g["muted"] = muted
+                    if not g["exe"] and exe_path:
+                        g["exe"] = exe_path
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        self._app_vols = vols
+        self._app_state = {k: (g["volume"], g["muted"]) for k, g in grouped.items()}
+        items = list(grouped.values())
+        items.sort(key=lambda x: (not x["active"], x["name"].lower()))
+        return items
+
+    def set_app_volume(self, key: str, v: float):
+        key = (key or "").lower()
+        v = max(0.0, min(1.0, float(v)))
+        handles = self._app_vols.get(key)
+        if not handles:
+            self.list_sessions()
+            handles = self._app_vols.get(key) or []
+        dead = False
+        for sv in handles:
+            try:
+                sv.SetMasterVolume(v, None)
+                if v > 0.001 and self._app_state.get(key, (v, False))[1]:
+                    sv.SetMute(0, None)
+            except Exception:  # noqa: BLE001
+                dead = True
+        muted = False if v > 0.001 else self._app_state.get(key, (v, False))[1]
+        self._app_state[key] = (v, muted)
+        if dead:
+            self._app_vols.pop(key, None)
+
+    def toggle_app_mute(self, key: str) -> tuple[float, bool] | None:
+        key = (key or "").lower()
+        handles = self._app_vols.get(key)
+        if not handles:
+            self.list_sessions()
+            handles = self._app_vols.get(key) or []
+        if not handles:
+            return None
+        cur_vol, cur_muted = self._app_state.get(key, (1.0, False))
+        target = not cur_muted
+        for sv in handles:
+            try:
+                sv.SetMute(1 if target else 0, None)
+            except Exception:  # noqa: BLE001
+                continue
+        self._app_state[key] = (cur_vol, target)
+        return cur_vol, target
 
 
 # ======================================================================

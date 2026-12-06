@@ -49,11 +49,13 @@ def thunderbird_running() -> bool:
 
 class MailCheckService(QtCore.QObject):
     new_mail = QtCore.Signal(str, int)        # 账户, 新邮件数
+    code_detected = QtCore.Signal(str, str)   # (code, source)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         ui(lambda: None)
         self._known: dict[str, set] = {}
+        self._recent_codes: dict[str, float] = {}
         self._busy = False
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self.check)
@@ -82,11 +84,15 @@ class MailCheckService(QtCore.QObject):
         run_bg(self._check_all, accts, on_done=self._done, on_error=lambda e: setattr(self, "_busy", False))
 
     @staticmethod
-    def _unseen(a: dict) -> set:
+    def _unseen(a: dict, known: set | None = None) -> tuple[set, list[tuple[str, str]]]:
+        from email import message_from_bytes
+        from email.header import decode_header
+        from .reminders import extract_verification_code
+
         m = imaplib.IMAP4_SSL(a["host"], int(a.get("port") or 993), timeout=20)
+        codes: list[tuple[str, str]] = []
         try:
             m.login(a["user"], a["password"])
-            # 部分服务商（163）要求先发送客户端 ID
             try:
                 imaplib.Commands.setdefault("ID", ("AUTH", "SELECTED", "NONAUTH"))
                 m._simple_command("ID", '("name" "wisland" "version" "1.0")')
@@ -94,32 +100,61 @@ class MailCheckService(QtCore.QObject):
                 pass
             m.select("INBOX", readonly=True)
             typ, data = m.uid("search", None, "UNSEEN")
-            return set((data[0] or b"").split()) if typ == "OK" else set()
+            uids = set((data[0] or b"").split()) if typ == "OK" else set()
+            if known is not None and cfg.get("reminders.code_enabled", True):
+                new_uids = sorted(uids - known)[-2:]
+                for uid in new_uids:
+                    try:
+                        t2, d2 = m.uid("fetch", uid, "(BODY.PEEK[]<0.4096>)")
+                        if t2 != "OK" or not d2 or not isinstance(d2[0], tuple):
+                            continue
+                        raw = d2[0][1]
+                        msg = message_from_bytes(raw)
+                        subj_parts = []
+                        for part, enc in decode_header(msg.get("Subject", "")):
+                            if isinstance(part, bytes):
+                                subj_parts.append(part.decode(enc or "utf-8", "ignore"))
+                            else:
+                                subj_parts.append(str(part))
+                        subj = "".join(subj_parts)
+                        body_txt = raw.decode("utf-8", "ignore")
+                        code = extract_verification_code(subj + "\n" + body_txt)
+                        if code:
+                            codes.append((code, subj[:24] or a["user"]))
+                    except Exception:  # noqa: BLE001
+                        continue
+            return uids, codes
         finally:
             try:
                 m.logout()
             except Exception:  # noqa: BLE001
                 pass
 
-    def _check_all(self, accts: list[dict]) -> list[tuple[str, set | None]]:
+    def _check_all(self, accts: list[dict]) -> list[tuple[str, set | None, list[tuple[str, str]]]]:
         out = []
         for a in accts:
             try:
-                out.append((a["user"], self._unseen(a)))
+                uids, codes = self._unseen(a, self._known.get(a["user"]))
+                out.append((a["user"], uids, codes))
             except Exception as e:  # noqa: BLE001
                 print(f"IMAP 检查失败 {a.get('host')}: {str(e)[:80]}")
-                out.append((a["user"], None))
+                out.append((a["user"], None, []))
         return out
 
     def _done(self, res):
         self._busy = False
         tb = thunderbird_running()
-        for user, uids in res:
+        now = time.time()
+        for user, uids, codes in res:
             if uids is None:
                 continue
             first = user not in self._known
             new = uids - self._known.get(user, set())
             self._known[user] = uids
+            for code, src in codes:
+                if now - self._recent_codes.get(code, 0.0) > 30.0:
+                    self._recent_codes[code] = now
+                    self.code_detected.emit(code, src)
             if not first and new and not tb:
                 self.new_mail.emit(user, len(new))
 

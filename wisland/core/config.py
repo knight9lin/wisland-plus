@@ -23,7 +23,11 @@ DEFAULTS: dict = {
         "screen_name": "",          # 拖动后记住显示器名称；兼容旧配置的序号
         "hidden_pages": [],         # 隐藏的导航页；关闭股票页也会停止行情和提醒
         "theme": "auto",            # auto / light / dark
-        "hide_fullscreen": False,      # True = 前台全屏（游戏/视频）时隐藏灵动岛
+        "hide_fullscreen": True,       # True = 前台全屏（游戏/视频）时隐藏灵动岛
+        "eco_mode": True,              # 轻量节能模式：静止时休眠重绘、降低轮询与截屏频率
+        "simple_glass": False,         # 纯磨砂背景：免后台截屏，老电脑最省 CPU/GPU
+        "album_accent": True,          # 听歌时主题强调色跟随专辑封面动态取色
+        "float_rounded": True,         # 展开时脱离边缘变成全四角圆角卡片
         "hover_expand_ms": 120,
         "collapse_delay_ms": 320,
         "exclude_from_capture": False,  # False = 灵动岛出现在截图 / 录屏里（取背景时只临时排除自己）
@@ -34,6 +38,7 @@ DEFAULTS: dict = {
         "pinned": False,            # 旧版"保持展开"（兼容）
         "compact_view": "clock",    # 收起态视图：clock / pet / music（滚轮切换）
         "edge_strip": False,        # 收起时仅显示沿吸附边的 4 像素细条
+        "lock_position": True,      # 锁定位置：开启后需按住 Alt 才能拖动灵动岛
         "auto_cycle_s": 30,         # 时间天气与小形象自动轮换的间隔（秒），0 = 不轮换
         "passthrough": False,       # 可穿透：鼠标穿过灵动岛，只响应右键（不影响展开 / 收起）
     },
@@ -45,28 +50,59 @@ DEFAULTS: dict = {
     "media": {
         "auto_show": True,           # 开始播放时收起态自动切到音乐（暂停 8 秒后切回）
         "lyrics": True,              # 收起态显示歌词（网易云优先，LRCLIB 回退）
+        "taskbar_lyrics": False,     # 任务栏歌词模式（贴在任务栏区域显示实时歌词）
         "netease_log": True,         # 读取网易云本地日志获得播放状态与进度（网易云默认不接入系统媒体控件）
-        "priority": ["cloudmusic", "bilibili", "chrome", "zen", "msedge", "firefox"],
+        "priority": ["cloudmusic", "qqmusic", "kugou", "soda", "applemusic", "bilibili", "chrome", "zen", "msedge", "firefox"],
     },
     "notify": {
+        "all_apps": True,           # 所有软件的系统通知与任务栏闪烁都在灵动岛提示，点击跳转
         # wpndatabase 中的 NotificationHandler.PrimaryId 前缀 -> 显示名 / 类型
         "toast_apps": {
             "QQ": {"name": "QQ", "kind": "qq"},
             "ThunderbirdToast": {"name": "邮件", "kind": "mail"},
             "Weixin": {"name": "微信", "kind": "wechat"},
+            "Feishu": {"name": "飞书", "kind": "feishu"},
+            "Lark": {"name": "飞书", "kind": "feishu"},
+            "DingTalk": {"name": "钉钉", "kind": "dingtalk"},
+            "Alibaba.DingTalk": {"name": "钉钉", "kind": "dingtalk"},
         },
         # 任务栏闪烁（FlashWindow）的进程 -> 显示名 / 类型
         "flash_processes": {
             "weixin.exe": {"name": "微信", "kind": "wechat"},
             "wechat.exe": {"name": "微信", "kind": "wechat"},
             "qq.exe": {"name": "QQ", "kind": "qq"},
+            "feishu.exe": {"name": "飞书", "kind": "feishu"},
+            "lark.exe": {"name": "飞书", "kind": "feishu"},
+            "dingtalk.exe": {"name": "钉钉", "kind": "dingtalk"},
             "thunderbird.exe": {"name": "邮件", "kind": "mail"},
         },
         "open": {
             "qq": "",          # 例：C:/Program Files/Tencent/QQNT/QQ.exe
             "wechat": "",      # 例：C:/Program Files/Tencent/Weixin/Weixin.exe
+            "feishu": "",
+            "dingtalk": "",
             "mail": "",        # 例：C:/Program Files/Mozilla Thunderbird/thunderbird.exe
         },
+    },
+    "reminders": {
+        "corner_toast": True,          # 左下角轻提醒浮窗总开关
+        "toast_sticky": True,          # 左下角消息/提醒常驻，点击后才消失（False 则几秒后自动消失）
+        "code_enabled": True,          # 通知/邮件验证码自动识别与一键复制
+        "bluetooth_enabled": True,     # 蓝牙/无线设备连接与低电量提醒
+        "bluetooth_low_pct": 20,
+        "water_enabled": False,        # 喝水提醒（可在右键菜单一键开启）
+        "water_interval_min": 45,
+        "water_goal_ml": 2000,
+        "water_cup_ml": 250,
+        "sit_enabled": False,          # 久坐提醒（可在右键菜单一键开启）
+        "sit_interval_min": 60,
+        "sound_enabled": True,         # 番茄钟/待办/喝水轻柔提示音（全屏静音）
+        "osd_enabled": True,           # CapsLock / NumLock 切换提示
+        "usb_enabled": True,           # USB / 外设插拔左下角提醒
+        "rain_alert": True,            # 未来 3 小时降雨/降雪提前提醒
+        "screentime_enabled": True,    # 今日用机时长与常用软件统计
+        "agent_quota_toast": True,     # AI Agent 启动时自动左下角播报额度
+        "plugins_enabled": True,       # 本地 data/plugins/*/state.json 插件监听
     },
     "stocks": {
         # 自选（腾讯财经代码：sh/sz/bj + 6 位，hk + 5 位，us + 代码）；也可在股票页点 + 搜索添加、右键删除
@@ -127,6 +163,13 @@ DEFAULTS: dict = {
         "source": "",
     },
     "clipboard": {"max": 10},      # 只保留最近 10 条（置顶的不计）
+    "usage": {
+        # 可选：添加 OpenRouter / New API / One API 中转站余额监控
+        # 例：[{"name": "OpenRouter", "type": "openrouter", "api_key": "sk-or-..."}]
+        # 或：[{"name": "我的中转站", "type": "newapi", "base_url": "https://example.com", "api_key": "sk-..."}]
+        "relays": [],
+        "low_balance_usd": 1.0,
+    },
     "launcher": [
         {"name": "文件资源管理器", "path": "C:/Windows/explorer.exe"},
     ],

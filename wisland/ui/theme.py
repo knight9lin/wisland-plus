@@ -60,6 +60,8 @@ class G:
     EYE_OFF = "\uED1A"
     SEARCH = "\uE721"
     LIVE = "\uE720"   # 麦克风
+    HOTSPOT = "\uE704"   # 移动热点
+    HEADPHONE = "\uE7F6"   # 声音输出 / 耳机
 
 
 def ui_font(px: float, weight: QtGui.QFont.Weight = QtGui.QFont.Weight.Normal, num: bool = False) -> QtGui.QFont:
@@ -230,10 +232,18 @@ class Theme(QtCore.QObject):
 
     @property
     def accent(self) -> QtGui.QColor:
-        return self._c("on")
+        dyn = getattr(self, "_dynamic_accent", None)
+        return QtGui.QColor(dyn) if dyn is not None else self._c("on")
 
     def on_color(self) -> QtGui.QColor:
-        return self._c("on")
+        return self.accent
+
+    def set_dynamic_accent(self, color: QtGui.QColor | None):
+        cur = getattr(self, "_dynamic_accent", None)
+        if (cur is None and color is None) or (cur is not None and color is not None and cur.rgba() == color.rgba()):
+            return
+        self._dynamic_accent = QtGui.QColor(color) if color is not None else None
+        self.changed.emit()
 
     def on_fg(self, a: float = 1.0) -> QtGui.QColor:
         c = QtGui.QColor(self.pal.get("on_fg", "#ffffff"))
@@ -265,9 +275,42 @@ class Theme(QtCore.QObject):
 KIND_COLORS = {
     "qq": QtGui.QColor("#12b7f5"),
     "wechat": QtGui.QColor("#07c160"),
+    "feishu": QtGui.QColor("#3370ff"),
+    "dingtalk": QtGui.QColor("#0089ff"),
     "mail": QtGui.QColor("#ff9f0a"),
+    "gmail": QtGui.QColor("#ea4335"),
     "stock": QtGui.QColor("#ff5a52"),
     "other": QtGui.QColor("#8e8e93"),
 }
+
+
+def extract_album_accent(img: QtGui.QImage | QtGui.QPixmap | None, dark: bool = True) -> QtGui.QColor | None:
+    """从专辑封面快速提取柔和、可读的主强调色（4x4 采样，几乎零开销）。"""
+    if img is None or img.isNull():
+        return None
+    qimg = img.toImage() if isinstance(img, QtGui.QPixmap) else img
+    tiny = qimg.scaled(4, 4, QtCore.Qt.AspectRatioMode.IgnoreAspectRatio, QtCore.Qt.TransformationMode.FastTransformation)
+    best: QtGui.QColor | None = None
+    best_score = -1.0
+    for y in range(tiny.height()):
+        for x in range(tiny.width()):
+            c = tiny.pixelColor(x, y)
+            h, s, l, _ = c.getHslF()
+            if h < 0 or s < 0.18:
+                continue
+            score = s * (1.0 - abs(l - 0.52))
+            if score > best_score:
+                best_score = score
+                best = c
+    if best is None:
+        return None
+    h, s, l, _ = best.getHslF()
+    # 夹紧饱和度与亮度，保证深/浅色模式下都柔和可读
+    s = min(0.75, max(0.32, s))
+    l = min(0.72, max(0.56, l)) if dark else min(0.50, max(0.34, l))
+    out = QtGui.QColor()
+    out.setHslF(h, s, l, 1.0)
+    return out
+
 
 theme = Theme()

@@ -53,10 +53,46 @@ def parse_lrc(text: str) -> list[tuple[float, str]]:
     return out[i:]
 
 
+_YRC_LINE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_YRC_WORD = re.compile(r"\((\d+),(\d+),\d+\)([^(]*)")
+
+
+def parse_yrc(text: str) -> tuple[list[tuple[float, str]], list[list[tuple[float, float, str]]]]:
+    """解析网易云 YRC 逐字歌词，返回 (lines[(start_s, full_text)], words_per_line[[(w_start_s, w_dur_s, word)]])。"""
+    rows = []
+    for raw in (text or "").splitlines():
+        m = _YRC_LINE.match(raw.strip())
+        if not m:
+            continue
+        t0 = int(m.group(1)) / 1000.0
+        body = m.group(3)
+        words = []
+        buf = []
+        for wm in _YRC_WORD.finditer(body):
+            ws = int(wm.group(1)) / 1000.0
+            wd = max(0.02, int(wm.group(2)) / 1000.0)
+            wtxt = wm.group(3)
+            if wtxt:
+                words.append((ws, wd, wtxt))
+                buf.append(wtxt)
+        full = "".join(buf).strip()
+        if full:
+            rows.append((t0, full, words))
+    rows.sort(key=lambda x: x[0])
+    i = 0
+    while i < len(rows) and (not rows[i][1] or (rows[i][0] < 40 and _CREDIT.match(rows[i][1]))):
+        i += 1
+    rows = rows[i:]
+    return [(t, s) for t, s, _ in rows], [w for _, _, w in rows]
+
+
 class Lyrics:
-    def __init__(self, lines: list[tuple[float, str]], trans: list[tuple[float, str]]):
+    def __init__(self, lines: list[tuple[float, str]], trans: list[tuple[float, str]],
+                 words: list[list[tuple[float, float, str]]] | None = None, duration: float = 0.0):
         self.times = [t for t, _ in lines]
         self.lines = [s for _, s in lines]
+        self.words = words if words and len(words) == len(lines) else None
+        self.duration = float(duration or 0.0) or ((self.times[-1] + 6.0) if self.times else 0.0)
         tmap = {round(t, 1): s for t, s in trans if s}
         self.trans = [tmap.get(round(t, 1), "") for t in self.times]
 
@@ -69,6 +105,30 @@ class Lyrics:
         if i < 0:
             return -1, "", ""
         return i, self.lines[i], self.trans[i]
+
+    def progress_at(self, pos: float) -> tuple[int, str, str, float]:
+        """-> (行号, 歌词, 翻译, 逐字进度 0..1)。优先使用 YRC 逐字时间戳，否则按行时长平滑插值。"""
+        i, line, tr = self.at(pos)
+        if i < 0 or not line:
+            return -1, "", "", 0.0
+        if self.words and self.words[i]:
+            ws = self.words[i]
+            total_chars = sum(len(w) for _, _, w in ws) or 1
+            done_chars = 0.0
+            for start_s, dur_s, wtxt in ws:
+                if pos >= start_s + dur_s:
+                    done_chars += len(wtxt)
+                elif pos > start_s:
+                    done_chars += len(wtxt) * ((pos - start_s) / dur_s)
+                    break
+                else:
+                    break
+            return i, line, tr, max(0.0, min(1.0, done_chars / total_chars))
+        t0 = self.times[i]
+        t1 = self.times[i + 1] if i + 1 < len(self.times) else t0 + 4.5
+        dur = max(1.2, min(8.0, t1 - t0))
+        frac = max(0.0, min(1.0, (pos - t0) / dur))
+        return i, line, tr, frac
 
 
 class LyricsService(QtCore.QObject):
@@ -143,32 +203,52 @@ class LyricsService(QtCore.QObject):
         sid = str(m.get("song_id") or "") or self._search(m)
         if not sid:
             return None
-        r = self._client.get(API + "/song/lyric", params={"id": sid, "lv": 1, "tv": -1})
+        r = self._client.get(API + "/song/lyric", params={"id": sid, "lv": 1, "tv": -1, "yv": 1})
         r.raise_for_status()
         j = r.json()
         if j.get("nolyric") or j.get("uncollected"):
             return None
-        lines = parse_lrc((j.get("lrc") or {}).get("lyric", ""))
         trans = parse_lrc((j.get("tlyric") or {}).get("lyric", ""))
-        lyr = Lyrics(lines, trans)
+        dur = float(m.get("_found_duration") or m.get("duration") or 0.0)
+        yrc_raw = (j.get("yrc") or {}).get("lyric", "")
+        if yrc_raw:
+            ylines, ywords = parse_yrc(yrc_raw)
+            if ylines:
+                return Lyrics(ylines, trans, ywords, duration=dur)
+        lines = parse_lrc((j.get("lrc") or {}).get("lyric", ""))
+        lyr = Lyrics(lines, trans, duration=dur)
         return lyr if lyr else None
 
     def _search(self, m: dict) -> str:
         dur = float(m.get("duration") or 0)
-        if not (30 <= dur <= 15 * 60):
-            return ""  # 避免把没有时间轴或很长的视频误配为歌曲
+        artist = (m.get("artist") or "").strip()
+        if dur > 0 and not (30 <= dur <= 15 * 60):
+            return ""  # 避免把很长的视频误配为歌曲
+        if dur <= 0 and not artist:
+            return ""  # 无时长且无歌手信息时（多为浏览器视频）不搜索
         title = re.sub(r"\s*[\(（\[【].*?[\)）\]】]\s*", " ", m.get("title") or "").strip() or m.get("title", "")
-        q = f"{title} {m.get('artist') or ''}".strip()
+        q = f"{title} {artist}".strip()
         r = self._client.get(API + "/search/get/web", params={"s": q, "type": 1, "limit": 8})
         r.raise_for_status()
         songs = ((r.json().get("result") or {}).get("songs")) or []
         names = {_name(title), _name(m.get("title"))}
         matches = []
-        for song in songs:
-            delta = abs((song.get("duration") or 0) / 1000 - dur)
-            if song.get("id") and _name(song.get("name")) in names and delta <= 8:
-                matches.append((delta, str(song["id"])))
-        return min(matches)[1] if matches else ""
+        for idx, song in enumerate(songs):
+            if not song.get("id") or _name(song.get("name")) not in names:
+                continue
+            sdur = float(song.get("duration") or 0) / 1000.0
+            if dur > 0:
+                delta = abs(sdur - dur)
+                if delta <= 8:
+                    matches.append((delta, str(song["id"]), sdur))
+            else:
+                matches.append((float(idx), str(song["id"]), sdur))
+        if not matches:
+            return ""
+        _, best_id, best_dur = min(matches)
+        if best_dur > 0:
+            m["_found_duration"] = best_dur
+        return best_id
 
     def _lrclib(self, m: dict) -> Lyrics | None:
         dur = float(m.get("duration") or 0)

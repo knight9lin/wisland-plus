@@ -620,7 +620,7 @@ class TranslatePage(Page):
     def __init__(self, ctx):
         super().__init__(ctx)
         self.req = -1
-        self.input = TextEdit("日语")
+        self.input = TextEdit("输入日语或英语…")
         self.input.setFixedHeight(86)
         self.input.focus_wanted.connect(self.want_focus)
         self.input.submit.connect(self.go)
@@ -647,20 +647,23 @@ class TranslatePage(Page):
         text_w = QtWidgets.QWidget()
         text_w.setLayout(vbox(self.input, hbox(go, clipb, None, spacing=6), (self.out_card, 1), spacing=8))
 
-        # 实时字幕（移植自译声：系统声音 → 日语识别 → 翻译）
+        # 实时字幕（支持日语 / 英语，关联 Gemini 实时识别翻译）
         self.live_btn = PillButton("开始聆听", G.LIVE, height=30, primary=True)
         self.live_btn.clicked.connect(lambda: ctx.live.toggle())
+        self.lang_seg = Segmented(["日语", "英语"], height=28)
+        self.lang_seg.setFixedWidth(104)
+        self.lang_seg.set_index(1 if ctx.live.language() == "en" else 0)
+        self.lang_seg.changed.connect(self._on_lang_changed)
         self.live_status = Label("", 11.5, level=3)
         self.level = LevelBar()
         clear = IconButton(G.TRASH, 30, 12, "清空")
         self.view = LiveView()
-        self.view.hint = "播放日语视频后点「开始聆听」" + (
-            "" if ctx.live.available()[0] else "\n（第一次使用会先自动下载约 630MB 的识别模型）")
+        self._update_live_hint()
         clear.clicked.connect(self.view.clear)
         live_card = Card(radius=16)
         live_card.setLayout(vbox((self.view, 1), margins=(10, 8, 10, 8)))
         live_w = QtWidgets.QWidget()
-        live_w.setLayout(vbox(hbox(self.live_btn, self.level, self.live_status, None, clear, spacing=8), (live_card, 1), spacing=8))
+        live_w.setLayout(vbox(hbox(self.live_btn, self.lang_seg, self.level, self.live_status, None, clear, spacing=8), (live_card, 1), spacing=8))
 
         # 查词与单词本（Anki）
         from ..lookup import LookupPopup
@@ -733,6 +736,18 @@ class TranslatePage(Page):
         self.input.clear()
         self.out.setText("")
         self.state.setText("")
+
+    def _on_lang_changed(self, i: int):
+        self.ctx.live.set_language("en" if i == 1 else "ja")
+        self._update_live_hint()
+
+    def _update_live_hint(self):
+        lang_name = "英语" if self.ctx.live.language() == "en" else "日语"
+        self.view.hint = (
+            f"点「开始聆听」自动联动 Win11 实时字幕 + DeepSeek {lang_name}翻译\n"
+            f"（首次使用请在 Win11 实时字幕右上角齿轮里选好「{lang_name}」语言）"
+        )
+        self.view.update()
 
     def show_live(self):
         self.mode.set_index(1)

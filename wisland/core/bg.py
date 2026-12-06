@@ -70,8 +70,14 @@ def launch(path: str, args: list[str] | None = None) -> bool:
     import os
     try:
         if path.lower().endswith((".exe", ".bat", ".cmd")):
-            subprocess.Popen([path, *(args or [])], cwd=os.path.dirname(path) or None,
-                             creationflags=0x00000008 | 0x00000200)  # DETACHED | NEW_PROCESS_GROUP
+            try:
+                subprocess.Popen([path, *(args or [])], cwd=os.path.dirname(path) or None,
+                                 creationflags=0x00000008 | 0x00000200)  # DETACHED | NEW_PROCESS_GROUP
+            except OSError as e:
+                if getattr(e, "winerror", 0) == 740:
+                    os.startfile(path)  # noqa: S606
+                else:
+                    raise
         else:
             os.startfile(path)  # noqa: S606
         return True

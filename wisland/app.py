@@ -75,42 +75,130 @@ def _registered_autostart() -> str:
         return ""
 
 
-def autostart_enabled() -> bool:
-    return _registered_autostart().casefold() == _autostart_cmd().casefold()
+FAST_TASK_NAME = "Wisland_FastStartup"
+
+
+def _is_gui_exe(path) -> bool:
+    try:
+        import struct
+        with open(path, "rb") as f:
+            data = f.read(1024)
+        if len(data) < 0x40 or data[:2] != b"MZ":
+            return False
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe + 0x5E > len(data) or data[pe:pe + 4] != b"PE\x00\x00":
+            return False
+        return struct.unpack_from("<H", data, pe + 0x5C)[0] == 2
+    except OSError:
+        return False
+
+
+def _direct_pyw() -> tuple[str, str]:
+    pyw = ROOT / "runtime" / "pythonw.exe"
+    if pyw.is_file() and _is_gui_exe(pyw):
+        return str(pyw), f'"{ROOT / "run.pyw"}"'
+    venv_pyw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+    if venv_pyw.is_file() and _is_gui_exe(venv_pyw):
+        return str(venv_pyw), f'"{ROOT / "run.pyw"}"'
+    wscript = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "wscript.exe")
+    return wscript, f'"{ROOT / "wisland.vbs"}"'
 
 
 def _autostart_cmd() -> str:
-    pyw = ROOT / "runtime" / "pythonw.exe"
-    if pyw.is_file():
-        return f'"{pyw}" -B "{ROOT / "run.pyw"}"'
-    wscript = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "wscript.exe")
-    return f'"{wscript}" "{ROOT / "wisland.vbs"}"'
+    exe, args = _direct_pyw()
+    return f'"{exe}" {args}'
+
+
+def _sync_fast_task(on: bool):
+    """同步零延迟登录计划任务，绕过 Windows 11 Explorer 对 HKCU\\Run 长达数十秒的队列节流。"""
+    import subprocess
+    exe, args = _direct_pyw()
+    exe_ps = exe.replace("'", "''")
+    args_ps = args.replace("'", "''")
+    cwd_ps = str(ROOT).replace("'", "''")
+    if on:
+        ps = (
+            "$svc = New-Object -ComObject 'Schedule.Service'; $svc.Connect(); "
+            "$u = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+            "$td = $svc.NewTask(0); "
+            "$td.Settings.DisallowStartIfOnBatteries = $false; "
+            "$td.Settings.StopIfGoingOnBatteries = $false; "
+            "$td.Settings.ExecutionTimeLimit = 'PT0S'; "
+            "$td.Settings.Priority = 4; "
+            "$td.Settings.StartWhenAvailable = $true; "
+            "$tr = $td.Triggers.Create(9); $tr.UserId = $u; $tr.Delay = 'PT0S'; "
+            f"$ac = $td.Actions.Create(0); $ac.Path = '{exe_ps}'; $ac.Arguments = '{args_ps}'; $ac.WorkingDirectory = '{cwd_ps}'; "
+            f"$null = $svc.GetFolder('\\').RegisterTaskDefinition('{FAST_TASK_NAME}', $td, 6, $u, $null, 3)"
+        )
+    else:
+        ps = (
+            "$svc = New-Object -ComObject 'Schedule.Service'; $svc.Connect(); "
+            f"try {{ $svc.GetFolder('\\').DeleteTask('{FAST_TASK_NAME}', 0) }} catch {{}}"
+        )
+    try:
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            creationflags=0x08000000,
+        )
+    except OSError:
+        pass
+
+
+def autostart_enabled() -> bool:
+    cur = _registered_autostart().casefold()
+    return bool(cur) and (str(ROOT / "run.pyw").casefold() in cur or str(ROOT / "wisland.vbs").casefold() in cur)
 
 
 def fix_autostart():
-    """旧版本直接用 .venv/Scripts/pythonw.exe 自启：在 uv 创建的环境里会弹出终端窗口，
-    关掉窗口灵动岛也会退出。检测到旧的命令就改成通过 wisland.vbs 启动。"""
-    cur = _registered_autostart().casefold()
-    old_python = str(ROOT / ".venv" / "Scripts" / "pythonw.exe").casefold()
-    if old_python in cur and str(ROOT / "run.pyw").casefold() in cur:
+    """若已开启开机自启，自动升级为直连 GUI pythonw.exe + 零延迟计划任务。"""
+    cur = _registered_autostart()
+    if not cur:
+        return
+    want = _autostart_cmd()
+    if cur.casefold() != want.casefold():
         try:
-            set_autostart(True)
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.SetValueEx(k, "wisland", 0, winreg.REG_SZ, want)
         except OSError:
             pass
+    bg.run_bg(lambda: _sync_fast_task(True))
 
 
 def set_autostart(on: bool):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             winreg.SetValueEx(k, "wisland", 0, winreg.REG_SZ, _autostart_cmd())
-        elif autostart_enabled():
+        elif _registered_autostart():
             try:
                 winreg.DeleteValue(k, "wisland")
             except OSError:
                 pass
+    _sync_fast_task(bool(on))
+
+
+def _disable_power_throttling():
+    """关闭 Windows 11 对后台无焦点窗口的定时器降频（EcoQoS / Timer Throttling），
+    避免灵动岛不聚焦时逐字歌词和动画掉帧卡顿。"""
+    import ctypes
+    try:
+        class _POWER_THROTTLING(ctypes.Structure):
+            _fields_ = [("Version", ctypes.c_uint32),
+                        ("ControlMask", ctypes.c_uint32),
+                        ("StateMask", ctypes.c_uint32)]
+        k32 = ctypes.windll.kernel32
+        # ProcessPowerThrottling = 4; EXECUTION_SPEED = 0x1, IGNORE_TIMER_RESOLUTION = 0x4
+        info = _POWER_THROTTLING(1, 0x1 | 0x4, 0)
+        k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(info), ctypes.sizeof(info))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def main():
+    _disable_power_throttling()
     QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -130,18 +218,27 @@ def main():
     from .services.mailcheck import MailCheckService
     from .services.media import MediaService
     from .services.notify import NotifyService
-    from .services.stocks import StockService
     from .services.system import RadioService, WindowService
     from .services.lyrics import LyricsService
+    from .services.focus import FocusTimerService, TodoService
+    from .services.osd import SystemOsdService
+    from .services.plugins import PLUGINS_DIR, LocalPluginService
+    from .services.reminders import DeviceBatteryService, HealthReminderService
+    from .services.screentime import ScreenTimeService
+    from .services.sound import play_chime
     from .services.translate import TranslateService
+    from .services.usage import AgentWatchService
     from .services.weather import WeatherService, weather_glyph
+    from .ui.corner_toast import CornerToastManager
     from .ui.island import Island
+    from .ui.pages.focus import FocusPage
     from .ui.pages.home import HomePage, MessagesPage
-    from .ui.pages.info import StocksPage, WeatherPage
+    from .ui.pages.info import WeatherPage
     from .ui.pages.system import ControlsPage, styled_menu
     from .ui.pages.tools import ClipboardPage, TranslatePage
     from .ui.pages.usage import UsagePage
-    from .ui.theme import KIND_COLORS, THEME_NAMES, G, theme
+    from .ui.taskbar_lyrics import TaskbarLyricsBar
+    from .ui.theme import KIND_COLORS, THEME_NAMES, G, extract_album_accent, theme
     from .ui.widgets import glyph_pixmap
 
     theme.set_mode(cfg.get("island.theme", "auto"))
@@ -152,13 +249,31 @@ def main():
     ctx.radio = RadioService()
     ctx.windows = WindowService()
     ctx.notify = NotifyService()
-    ctx.stocks = StockService()
+    ctx.stocks = None
     ctx.weather = WeatherService()
     ctx.clash = ClashService()
     ctx.translate = TranslateService()
     ctx.lyrics = LyricsService()
     ctx.clipboard = ClipboardService()
     ctx.mailcheck = MailCheckService()
+    ctx.focus = FocusTimerService()
+    ctx.todos = TodoService()
+    ctx.bt_battery = DeviceBatteryService()
+    ctx.health = HealthReminderService(dnd_fn=lambda: bool(getattr(ctx, "is_fullscreen", lambda: False)()))
+    ctx.toast = CornerToastManager(dnd_fn=lambda: bool(getattr(ctx, "is_fullscreen", lambda: False)()))
+    ctx.osd = SystemOsdService()
+    ctx.screentime = ScreenTimeService()
+    ctx.plugins = LocalPluginService()
+    ctx.agent_watch = AgentWatchService(
+        lambda name, summary: ctx.toast.show_toast(
+            f"{name} 已启动",
+            summary[:140],
+            accent="#6366f1",
+            badge="AI 额度",
+            actions=[("查看用量", lambda: island.expand("usage"))],
+            duration_s=7.0,
+        )
+    )
     from .live.service import LiveService
     ctx.live = LiveService()
     from .learn.service import LearnService
@@ -168,7 +283,7 @@ def main():
     ctx.windows.notice.connect(lambda t: ctx.island and ctx.island.activity({"glyph": _G().MESSAGE, "title": t}, 5.0))
     ctx.island = None
 
-    pages = [HomePage(ctx), MessagesPage(ctx), StocksPage(ctx), WeatherPage(ctx), ControlsPage(ctx),
+    pages = [HomePage(ctx), FocusPage(ctx), MessagesPage(ctx), WeatherPage(ctx), ControlsPage(ctx),
              ClipboardPage(ctx), TranslatePage(ctx), UsagePage(ctx)]
     ctx.pages = {p.key: p for p in pages}
     P = ctx.pages
@@ -182,6 +297,7 @@ def main():
     island = Island(pages, peak_fn=peak)
     ctx.island = island
     compact = island.compact
+    ctx.taskbar_lyrics = TaskbarLyricsBar(compact, dnd_fn=lambda: bool(getattr(ctx, "is_fullscreen", lambda: False)()))
 
     # ---------------- 媒体 ----------------
     media_st = {"key": None, "lyr": None, "prev_view": None, "playing": False}
@@ -194,8 +310,14 @@ def main():
             compact.set_lyrics(None)
         if k:
             lyr = ctx.lyrics.get(m)
-            if lyr is not None and compact.lyrics is not lyr:
-                compact.set_lyrics(lyr)
+            if lyr is not None:
+                if compact.lyrics is not lyr:
+                    compact.set_lyrics(lyr)
+                # 网易云 SMTC 不提供歌曲总时长时，用歌词接口拿到的真实时长补全进度条
+                if (m.get("duration") or 0) <= 0 and getattr(lyr, "duration", 0) > 0:
+                    m2 = dict(m, duration=lyr.duration)
+                    compact.set_media(m2)
+                    P["home"].media.set_media(m2)
 
     def on_lyrics_ready(k):
         if k == media_st["lyr"]:
@@ -232,6 +354,8 @@ def main():
     def on_cover(img):
         compact.set_cover(img)
         P["home"].media.set_cover(img)
+        if cfg.get("island.album_accent", True):
+            theme.set_dynamic_accent(extract_album_accent(img, dark=theme.dark) if img is not None else None)
         island._kick()
     ctx.media.cover_changed.connect(on_cover)
 
@@ -253,9 +377,18 @@ def main():
             island._kick()
         vol_state["last"] = key
     ctx.audio.volume_changed.connect(on_volume)
+    ctx.audio.output_changed.connect(P["ctl"].set_output)
     compact.set_view(cfg.get("island.compact_view", "clock"))
 
     def on_wheel(d):
+        import ctypes
+        if ctypes.windll.user32.GetAsyncKeyState(0x12) & 0x8000:  # Alt + 滚轮：直接调节系统音量
+            try:
+                cur_v = float(ctx.audio.volume())
+                ctx.audio.set_volume(max(0.0, min(1.0, cur_v + (0.05 if d > 0 else -0.05))))
+                return
+            except Exception:  # noqa: BLE001
+                pass
         v = compact.cycle_view(d)
         cfg.set("island.compact_view", v)
         island._kick()
@@ -277,15 +410,212 @@ def main():
     ctx.clash.updated.connect(on_clash)
 
 
-    # ---------------- 消息提醒 ----------------
+    # ---------------- 消息提醒 + 左下角浮窗（验证码 / 飞书钉钉 / 蓝牙 / 健康 / 专注待办） ----------------
+    def _on_code(code: str, src: str):
+        def _copy():
+            QtGui.QGuiApplication.clipboard().setText(code)
+            island.activity({"glyph": G.CHECK, "title": f"已复制验证码 {code}"}, 2.2)
+        ctx.toast.show_toast(
+            f"验证码：{code}",
+            f"来自 {src}",
+            accent="#10b981",
+            badge="验证码",
+            actions=[("一键复制", _copy)],
+            duration_s=10.0,
+        )
+        if not island.expanded:
+            island.activity({"glyph": G.CHECK, "color": "#10b981", "title": f"验证码 {code}", "sub": src}, 4.5)
+
+    ctx.notify.code_detected.connect(_on_code)
+    ctx.mailcheck.code_detected.connect(_on_code)
+
+    ctx.bt_battery.device_connected.connect(
+        lambda name, pct: ctx.toast.show_toast(f"{name} 已连接", f"当前电量 {pct}%", accent="#3b82f6", badge="蓝牙", duration_s=4.5)
+    )
+    ctx.bt_battery.low_battery.connect(
+        lambda name, pct: ctx.toast.show_toast(f"{name} 电量不足", f"剩余电量 {pct}%，请及时充电", accent="#ef4444", badge="低电量", duration_s=8.0)
+    )
+
+    def _chime(kind: str = "soft"):
+        play_chime(kind, dnd=bool(getattr(ctx, "is_fullscreen", lambda: False)()))
+
+    ctx.osd.key_toggled.connect(
+        lambda name, on: (
+            ctx.toast.show_toast(f"{name} {'已开启' if on else '已关闭'}", accent="#3b82f6" if on else "#64748b", badge="按键", duration_s=2.2, sticky=False)
+            if cfg.get("reminders.corner_toast", True)
+            else island.activity({"glyph": G.BOLT, "title": name, "sub": "已开启" if on else "已关闭"}, 2.0)
+        )
+    )
+    ctx.osd.device_event.connect(
+        lambda arrived, label: ctx.toast.show_toast(
+            f"{label} {'已接入' if arrived else '已拔出'}",
+            accent="#10b981" if arrived else "#94a3b8",
+            badge="设备",
+            duration_s=3.5,
+            sticky=False,
+        )
+    )
+    ctx.plugins.plugin_updated.connect(
+        lambda it: (
+            ctx.toast.show_toast(it["title"] or it["name"], it["body"], accent=it["accent"], badge=it["name"], duration_s=6.0)
+            if it.get("toast", True)
+            else island.activity({"glyph": G.BOLT, "color": it["accent"], "title": it["title"] or it["name"], "sub": it["body"][:40]}, 4.0)
+        )
+    )
+
+    def _on_water_due(today_ml: int, goal_ml: int, cup_ml: int):
+        _chime("soft")
+        def _drink():
+            ml, goal = ctx.health.drink_cup(cup_ml)
+            if "focus" in P:
+                P["focus"]._refresh_water_label()
+            ctx.toast.show_toast("已记录喝水", f"今日进度 {ml} / {goal} ml", accent="#38bdf8", badge="健康", duration_s=3.0)
+        ctx.toast.show_toast(
+            "该喝水啦",
+            f"今日已喝 {today_ml} / {goal_ml} ml（+{cup_ml} ml）",
+            accent="#38bdf8",
+            badge="喝水",
+            actions=[("已喝水", _drink), ("稍后 10m", lambda: ctx.health.snooze_water(10))],
+            duration_s=12.0,
+        )
+
+    ctx.health.water_due.connect(_on_water_due)
+    ctx.health.sit_due.connect(
+        lambda mins: (_chime("soft"), ctx.toast.show_toast(
+            "起来活动一下吧",
+            f"已经连续坐了 {mins} 分钟，伸个懒腰吧",
+            accent="#f59e0b",
+            badge="久坐",
+            actions=[("知道了", lambda: None), ("稍后 10m", lambda: ctx.health.snooze_sit(10))],
+            duration_s=10.0,
+        ))
+    )
+
+    def _on_focus_changed(st: dict):
+        compact.set_focus(st["text"] if st["running"] else "", st["label"])
+        island.update()
+
+    ctx.focus.changed.connect(_on_focus_changed)
+    ctx.focus.finished.connect(
+        lambda title, detail: (_chime("done"), ctx.toast.show_toast(
+            title,
+            detail,
+            accent="#f97316",
+            badge="专注",
+            actions=[("下一阶段", ctx.focus.next_phase)] if ctx.focus.mode == "pomodoro" else None,
+            duration_s=10.0,
+        ))
+    )
+    ctx.todos.due.connect(
+        lambda it: (_chime("alert"), ctx.toast.show_toast(
+            "待办到点提醒",
+            it.get("text", ""),
+            accent="#8b5cf6",
+            badge="待办",
+            actions=[
+                ("完成", lambda tid=it["id"]: ctx.todos.mark_done(tid)),
+                ("推迟 10m", lambda tid=it["id"]: ctx.todos.snooze(tid, 10)),
+            ],
+            duration_s=12.0,
+        ))
+    )
+
+    def _clear_notification_ui(kind: str):
+        """同步消除顶部灵动岛横幅、未读红点/计数，以及左下角同类卡片。"""
+        if kind:
+            ctx.notify.clear(kind)
+            ctx.toast.dismiss_tag(f"msg:{kind}")
+        if compact.activity and compact.activity.get("msg_kind") == kind:
+            compact.activity = None
+            island.unsetCursor()
+            island._kick()
+
+    def _jump_to_notification(n: dict):
+        """点击顶部灵动岛通知、左下角卡片或消息列表时，同步消红点并直接切到对应软件窗口。"""
+        kind = str(n.get("kind") or "")
+        _clear_notification_ui(kind)
+        hwnd = int(n.get("hwnd") or 0)
+        if hwnd and ctx.windows.activate(hwnd):
+            return
+        exe = str(n.get("exe") or "").strip()
+        if exe and ctx.windows.restore_running(exe):
+            return
+        if kind in ("qq", "wechat", "feishu", "dingtalk", "mail", "gmail"):
+            ctx.notify.open("mail" if kind == "gmail" else kind)
+            return
+        # 通用软件：先按应用名 / PrimaryId 匹配当前打开的窗口并激活
+        hints = [s.lower() for s in (n.get("name"), n.get("primary")) if s]
+        try:
+            for w in ctx.windows.list_windows():
+                wexe = (w.get("exe") or "").lower()
+                wtitle = (w.get("title") or "").lower()
+                wstem = wexe[:-4] if wexe.endswith(".exe") else wexe
+                for h in hints:
+                    if (wstem and (wstem in h or h in wstem)) or (len(h) >= 2 and h in wtitle):
+                        if ctx.windows.activate(w["hwnd"]):
+                            return
+        except Exception:  # noqa: BLE001
+            pass
+        # 兜底 1：若目标软件缩在托盘里没有可见窗口，尝试匹配启动器配置并用 open_or_focus 唤起
+        for item in cfg.get("launcher") or []:
+            lp = expand(item.get("path", ""))
+            lname = str(item.get("name") or "").lower()
+            lexe = os.path.basename(lp).lower()
+            lstem = lexe[:-4] if lexe.endswith(".exe") else lexe
+            for h in hints:
+                if (lname and (lname in h or h in lname)) or (lstem and (lstem in h or h in lstem)):
+                    if lp:
+                        ctx.windows.open_or_focus(lp, item.get("exe"))
+                        return
+        # 兜底 2：通用 Windows AUMID（PrimaryId）唤醒——无需逐个软件适配，直接交由系统 Shell 切到对应应用
+        primary = str(n.get("primary") or "").strip()
+        if primary:
+            try:
+                if "\\" in primary and os.path.exists(primary):
+                    ctx.windows.open_or_focus(primary)
+                    return
+                import subprocess
+                subprocess.Popen(
+                    ["explorer.exe", f"shell:AppsFolder\\{primary}"],
+                    creationflags=0x08000000,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    ctx.jump_to_notification = _jump_to_notification
+
     def on_notified(n):
         kind = n.get("kind", "other")
-        glyph = {"mail": G.MAIL, "qq": G.CHAT, "wechat": G.MESSAGE}.get(kind, G.BELL)
-        sub = "新邮件" if kind == "mail" else (n.get("sender") or "新消息")
+        glyph = {"mail": G.MAIL, "gmail": G.MAIL, "qq": G.CHAT, "wechat": G.MESSAGE}.get(kind, G.BELL)
+        if kind in ("mail", "gmail"):
+            sub = "新邮件"
+        elif n.get("body"):
+            sub = f"{n.get('sender') or ''}：{n['body']}" if n.get("sender") else n["body"]
+        else:
+            sub = n.get("sender") or "新消息"
         compact.pet.react("surprise")
         P["home"].pet.face.react("surprise")
-        island.activity({"glyph": glyph, "color": KIND_COLORS.get(kind, KIND_COLORS["other"]),
-                         "title": n.get("name", kind), "sub": sub}, 4.0)
+        col = KIND_COLORS.get(kind, KIND_COLORS["other"])
+        accent_hex = col.name() if isinstance(col, QtGui.QColor) else str(col)
+        island.activity({
+            "glyph": glyph,
+            "color": col,
+            "title": n.get("name", kind),
+            "sub": sub[:48],
+            "msg_kind": kind,
+            "on_click": lambda item=dict(n): _jump_to_notification(item),
+        }, 15.0)
+        # 所有软件消息同时在左下角弹出常驻轻卡片（点击卡片或关闭 × 都会同步清除灵动岛未读提示）
+        ctx.toast.show_toast(
+            f"{n.get('name', kind)}",
+            sub[:100],
+            accent=accent_hex,
+            badge="消息",
+            actions=[("打开软件", lambda item=dict(n): _jump_to_notification(item))],
+            duration_s=8.0,
+            tag=f"msg:{kind}",
+            on_dismiss=lambda k=kind: _clear_notification_ui(k),
+        )
         if P["msg"].active:
             P["msg"].refresh()
 
@@ -298,25 +628,43 @@ def main():
     ctx.notify.notified.connect(on_notified)
     ctx.notify.counts_changed.connect(on_counts)
     island.flash.connect(ctx.notify.on_flash)
-    ctx.mailcheck.new_mail.connect(lambda user, n: ctx.notify._emit(
-        {"kind": "mail", "name": "邮件", "source": "imap", "time": time.time()}))
+    def _on_new_mail(user, n):
+        is_gmail = "gmail" in str(user or "").lower()
+        ctx.notify._emit({
+            "kind": "gmail" if is_gmail else "mail",
+            "name": "Gmail" if is_gmail else "邮件",
+            "source": "imap",
+            "time": time.time(),
+        })
+    ctx.mailcheck.new_mail.connect(_on_new_mail)
 
-    # ---------------- 股票 ----------------
-    ctx.stocks.updated.connect(P["stock"].set_data)
+    # ---------------- 股票（已移除） ----------------
 
-    def on_stock_alert(a):
-        pct = a.get("pct") or 0
-        col = theme.up() if pct > 0 else theme.down()
-        island.activity({"glyph": G.STOCK, "color": col, "title": a.get("name", a.get("code", "")),
-                         "sub": a.get("text", ""), "sub_color": col}, 5.0)
-    ctx.stocks.alert.connect(on_stock_alert)
+    # ---------------- 天气（含未来降雨/降雪预警） ----------------
+    rain_st = {"last": 0.0}
 
-    # ---------------- 天气 ----------------
     def on_weather(d):
         P["weather"].set_data(d)
         if d.get("ok") or d.get("temp") is not None:
             g, fam = weather_glyph(d.get("icon"))
             compact.weather = (g, f"{round(d.get('temp', 0))}°", fam)
+        if d.get("ok") and cfg.get("reminders.rain_alert", True):
+            now = time.time()
+            if now - rain_st["last"] > 3 * 3600:
+                nxt = (d.get("hourly") or [])[:1]
+                for h in nxt:
+                    ic = str(h.get("icon") or "")
+                    pop = float(h.get("pop") or 0.0)
+                    if ic.startswith(("09", "10", "11", "13")) or pop >= 0.55:
+                        rain_st["last"] = now
+                        kind_txt = "降雪" if ic.startswith("13") else "降雨"
+                        ctx.toast.show_toast(
+                            f"未来 3 小时有{kind_txt}（{round(pop * 100)}%）",
+                            f"{d.get('city') or ''} 出门记得带伞",
+                            accent="#0ea5e9",
+                            badge="天气预警",
+                            duration_s=8.0,
+                        )
         island._kick()
     ctx.weather.updated.connect(on_weather)
 
@@ -369,10 +717,11 @@ def main():
     # ---------------- 菜单 / 托盘 ----------------
     def apply_pages():
         island.refresh_pages()
-        if "stock" in island.nav.keys():
-            ctx.stocks.start()
-        else:
-            ctx.stocks.stop()
+        if ctx.stocks is not None:
+            if "stock" in island.nav.keys():
+                ctx.stocks.start()
+            else:
+                ctx.stocks.stop()
 
     def set_page_enabled(key, enabled):
         hidden = list(cfg.get("island.hidden_pages") or [])
@@ -417,6 +766,55 @@ def main():
         a.setCheckable(True)
         a.setChecked(island.edge_strip)
         a.triggered.connect(island.set_edge_strip)
+        a = menu.addAction(("✓  " if island.position_locked() else "    ") + "锁定位置（按住 Alt 拖动）")
+        a.triggered.connect(lambda: island.set_position_locked(not island.position_locked()))
+        a = menu.addAction(("✓  " if island.eco_mode() else "    ") + "轻量节能模式")
+        a.triggered.connect(lambda: island.set_eco_mode(not island.eco_mode()))
+        a = menu.addAction(("✓  " if island.simple_glass() else "    ") + "纯磨砂背景（免截屏）")
+        a.triggered.connect(lambda: island.set_simple_glass(not island.simple_glass()))
+        a = menu.addAction(("✓  " if island.float_rounded() else "    ") + "展开时全圆角悬浮")
+        a.triggered.connect(lambda: island.set_float_rounded(not island.float_rounded()))
+        a = menu.addAction(("✓  " if bool(cfg.get("island.album_accent", True)) else "    ") + "专辑封面动态取色")
+        a.triggered.connect(lambda: (
+            cfg.set("island.album_accent", not bool(cfg.get("island.album_accent", True))),
+            theme.set_dynamic_accent(None) if not cfg.get("island.album_accent", True) else None,
+        ))
+        a = menu.addAction(("✓  " if ctx.taskbar_lyrics.enabled() else "    ") + "任务栏歌词模式")
+        a.triggered.connect(lambda: ctx.taskbar_lyrics.set_enabled(not ctx.taskbar_lyrics.enabled()))
+        a = menu.addAction(("✓  " if island.hide_fullscreen() else "    ") + "全屏时自动隐藏")
+        a.triggered.connect(lambda: island.set_hide_fullscreen(not island.hide_fullscreen()))
+        rm = menu.addMenu("提醒与左下角浮窗")
+        for rkey, rlabel, rdef in (
+            ("notify.all_apps", "所有软件通知上岛（点击跳转）", True),
+            ("reminders.corner_toast", "左下角提醒浮窗", True),
+            ("reminders.toast_sticky", "左下角提醒常驻（点击后消失）", True),
+            ("reminders.sound_enabled", "轻柔提示音效", True),
+            ("reminders.code_enabled", "验证码自动识别", True),
+            ("reminders.osd_enabled", "CapsLock / NumLock 提示", True),
+            ("reminders.usb_enabled", "USB / 外设插拔提醒", True),
+            ("reminders.bluetooth_enabled", "蓝牙设备电量提醒", True),
+            ("reminders.rain_alert", "降雨/降雪提前提醒", True),
+            ("reminders.agent_quota_toast", "AI Agent 启动自动播报额度", True),
+            ("reminders.water_enabled", "喝水提醒", False),
+            ("reminders.sit_enabled", "久坐提醒", False),
+        ):
+            cur_on = bool(cfg.get(rkey, rdef))
+            ra = rm.addAction(("✓  " if cur_on else "    ") + rlabel)
+            ra.triggered.connect(lambda _=False, k=rkey, d=rdef: cfg.set(k, not bool(cfg.get(k, d))))
+        rm.addSeparator()
+        rm.addAction("打开本地插件目录").triggered.connect(lambda: os.startfile(str(PLUGINS_DIR)))  # noqa: S606
+        rm.addAction("测试左下角提醒").triggered.connect(
+            lambda: (_chime("soft"), ctx.toast.show_toast(
+                "Wisland 左下角提醒",
+                "验证码、飞书/钉钉、蓝牙/USB、降雨、AI 额度、喝水与待办都会在这里轻柔弹出",
+                accent="#4f8cff",
+                badge="预览",
+                actions=[("收到", lambda: None)],
+                duration_s=5.0,
+                ignore_dnd=True,
+                force=True,
+            ))
+        )
         a = menu.addAction(("✓  " if island.passthrough() else "    ") + "可穿透")
         a.triggered.connect(lambda: island.set_passthrough(not island.passthrough()))
         a = menu.addAction(("✓  " if island.capture_visible() else "    ") + "参与截图")
@@ -475,6 +873,7 @@ def main():
     tray.setToolTip("wisland 灵动岛")
     tmenu = QtWidgets.QMenu()
     def foreground_island():
+        island._manual_wake = True
         island.set_fullscreen_hidden(False)
         island.showNormal()
         island.expand()
@@ -520,36 +919,81 @@ def main():
     if cyc > 0:
         QtCore.QTimer(app, interval=cyc * 1000, timeout=auto_cycle).start()
 
-    # ---------------- 全屏时隐藏 ----------------
+    # ---------------- 全屏时隐藏 + 空闲内存回收 ----------------
+    def is_fullscreen() -> bool:
+        try:
+            return bool(ctx.windows.foreground_is_fullscreen(int(island.winId())))
+        except Exception:  # noqa: BLE001
+            return False
+
+    ctx.is_fullscreen = is_fullscreen
+
+    def _trim_working_set():
+        if island.expanded or not island.eco_mode():
+            return
+        try:
+            import ctypes
+            import gc
+            gc.collect()
+            k32 = ctypes.windll.kernel32
+            k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except Exception:  # noqa: BLE001
+            pass
+
     def check_fullscreen():
         if not cfg.get("island.hide_fullscreen", True):
             island.set_fullscreen_hidden(False)
             return
+        if getattr(island, "_manual_wake", False) and island.expanded:
+            return
+        island._manual_wake = False
         try:
-            island.set_fullscreen_hidden(ctx.windows.foreground_is_fullscreen(int(island.winId())))
+            hide = bool(ctx.windows.should_hide_island(int(island.winId())))
         except Exception:  # noqa: BLE001
-            pass
-    fs_timer = QtCore.QTimer(app, interval=1000, timeout=check_fullscreen)
+            hide = False
+        island.set_fullscreen_hidden(hide)
+    fs_timer = QtCore.QTimer(app, interval=200, timeout=check_fullscreen)
+    QtCore.QTimer.singleShot(25000, _trim_working_set)
+    trim_timer = QtCore.QTimer(app, interval=300000, timeout=_trim_working_set)
+    trim_timer.start()
 
-    # ---------------- 启动 ----------------
+    # ---------------- 启动（先把灵动岛画上桌面，再分两阶段异步拉起服务） ----------------
     island.show()
-    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
-              ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
-        try:
-            if hasattr(s, "start"):
-                s.start()
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
-    if "stock" in island.nav.keys():
-        ctx.stocks.start()
+    check_fullscreen()
+    app.processEvents()
     fs_timer.start()
+
+    def _start_wave_1():
+        for s in (ctx.windows, ctx.media, ctx.audio, ctx.notify, ctx.taskbar_lyrics):
+            try:
+                if hasattr(s, "start"):
+                    s.start()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+
+    def _start_wave_2():
+        for s in (ctx.weather, ctx.brightness, ctx.radio, ctx.translate, ctx.clipboard,
+                  ctx.mailcheck, ctx.todos, ctx.bt_battery, ctx.health, ctx.osd,
+                  ctx.screentime, ctx.plugins, ctx.agent_watch):
+            try:
+                if hasattr(s, "start"):
+                    s.start()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+
+    QtCore.QTimer.singleShot(40, _start_wave_1)
+    QtCore.QTimer.singleShot(900, _start_wave_2)
 
     def shutdown():
         ctx.live.stop(wait=True)
+        ctx.toast.clear_all()
         for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.stocks,
-                  ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
+                  ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn,
+                  ctx.focus, ctx.todos, ctx.bt_battery, ctx.health, ctx.osd, ctx.screentime,
+                  ctx.plugins, ctx.agent_watch, ctx.taskbar_lyrics):
             try:
-                s.stop()
+                if s is not None and hasattr(s, "stop"):
+                    s.stop()
             except Exception:  # noqa: BLE001
                 pass
         cfg.save()

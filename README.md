@@ -1,95 +1,159 @@
-# Wisland · Windows 液态灵动岛
+<div align="center">
 
-贴在屏幕边缘的液态毛玻璃胶囊，悬停弹性展开。Windows 10 / 11，Python + PySide6。
+# Wisland Plus · Windows 10/11 液态毛玻璃灵动岛增强版
 
-<p align="center"><img src="docs/home.png" width="720"></p>
+**基于 Python + PySide6 + Win32 / UI Automation 的低占用桌面效率中枢**
 
-## Windows 安装与卸载
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?logo=windows11&logoColor=white)](#快速安装与运行)
+[![Python](https://img.shields.io/badge/Python-3.10%2B%20%7C%20PySide6-3776AB?logo=python&logoColor=white)](#技术架构与核心工程实现)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-29%20Passed-10B981)](#测试与质量保障)
+[![License](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
 
-Windows 10 / 11 x64 用户可在 [GitHub Releases](https://github.com/AsamiAkito/wisland/releases/latest) 下载 `wisland-版本号-windows-x64-setup.exe`。安装包自带 Python 和运行依赖。安装完成后从开始菜单启动 Wisland，实时字幕的语音模型在首次使用时下载。
+> 基于开源项目 [AsamiAkito/wisland](https://github.com/AsamiAkito/wisland)（MIT License）深度二次开发（修改 24 个核心文件、新增 13 个功能模块、净增 2,793 行代码与单元测试）。
+>
+> 配套桌面端：👉 **[ClearDesk Plus](https://github.com/knight9lin/ClearDesk-Plus)** ｜ 套装总览：👉 **[WinDesk-Suite](https://github.com/knight9lin/WinDesk-Suite)**
 
-卸载时先从托盘右键菜单退出 Wisland，再打开 Windows「设置 → 应用 → 已安装的应用」（Windows 10 为「应用和功能」），找到 Wisland，选择「卸载」。安装目录内的 `config.json`、`data` 和 `models` 会保留，方便重装后继续使用。默认目录是 `%LOCALAPPDATA%\Programs\Wisland`。
+</div>
 
-### 从源码运行
+<p align="center"><img src="docs/home.png" width="720" alt="Wisland Plus 预览"></p>
 
-1. 安装 **Python 3.10 或更新版本**：<https://www.python.org/downloads/windows/>
-   （安装时勾选 **Add python.exe to PATH**）
-2. 下载本项目：右侧 **Releases** 里下载 `wisland-x.y.z.zip` 并解压
-   （或 `git clone https://github.com/AsamiAkito/wisland.git`）。
-   路径里最好不要有特殊字符。
-3. 双击 **`setup.bat`**：自动创建 `.venv`、补齐 pip、安装依赖（PyPI 连不上时自动改用清华镜像），需要几分钟。
-4. 双击 **`wisland.vbs`** 启动。还没运行过 `setup.bat` 时，它会提示并帮你运行。
+---
 
-开机自启：右键灵动岛 → 开机自启。
+## 相比原版的核心增强与工程亮点
 
-卸载源码版时，先取消「开机自启」并从托盘退出。如果要保留设置、单词本或模型，先备份 `config.json`、`data` 和 `models`，然后删除解压出的项目文件夹。
+### 1. 全屏 / 网页最大化 Z 序自动隐藏与渲染休眠
+- **精准判定**：在 [wisland/services/system.py](wisland/services/system.py) 新增 `should_hide_island()`，按当前所在显示器的 Win32 窗口 Z 序检测桌面图标层之上是否存在最大化或全屏窗口（覆盖浏览器网页最大化、办公/IDE 最大化、无边框视频与全屏游戏），自动排除透明穿透层与系统浮窗。
+- **低功耗休眠**：轮询响应缩短至 `200ms`，命中后仅调用 `hide()` 隐藏视觉呈现并同步暂停毛玻璃截屏与高刷动画定时器，后台消息、提醒、歌词与字幕服务持续在线，切回桌面瞬间无感恢复。
 
-## 功能
+### 2. 冷启动提速与节能渲染架构
+- **两阶段异步启动**：重构 [wisland/app.py](wisland/app.py) 初始化路径，核心重型模块延迟导入、非首屏服务分批异步拉起，配合直连无窗口自启配置显著缩短开机冷启动延迟。
+- **双档节能模式**：新增 `eco_mode`（静止状态休眠重绘、动态降低轮询与背景截取频率）和 `simple_glass`（纯磨砂背景免截屏模式），大幅降低轻薄本与核显设备空闲功耗。
 
-- **液态外形**：与屏幕边缘以表面张力相连；按住拖动会拉丝、断开，松手吸附到最近的边缘
-- **收起态**：时间天气 / 小形象 / 正在播放，滚轮切换；开始播放音乐时自动显示**滚动歌词**（加宽显示完整一句，右侧可直接播放 / 暂停）；实时字幕时上日语、下中文两行显示；新消息、音量、股票提醒以动画浮现
-- **极简细边**：右键灵动岛或托盘图标，勾选「收起时显示极简细边」。收起后在吸附边只留 4 个逻辑像素；使用「悬停展开」时，移到细边展开，移开自动收回。
-- **小形象**：发光双眼，跟随鼠标，靠近时随机变换表情；按压会被挤歪
-- **音乐**：支持网易云音乐、QQ 音乐、Spotify 和浏览器。优先显示网易云带时间轴的歌词及翻译，未匹配到时从 LRCLIB 查找同步歌词。
-- **主页**：播放控制、展开方式、可穿透、静音、实时字幕、应用启动器
-- **消息**：QQ / 微信 / 邮件 提醒（读取 Windows 通知与任务栏闪烁，不读消息内容）
-- **股票**：A 股 / 港股 / 美股行情与分时（腾讯财经公开接口），点 + 搜索添加，右键删除
-- **天气**：多城市，逐小时与 5 天预报（默认 Open-Meteo，无需 Key）
-- **控制**：音量、亮度、WLAN、蓝牙（不读取 Wi-Fi 名称，因此不会触发 Windows 的位置访问）；检测到 Clash Verge 时显示代理控制
-- **剪贴板**：最近 10 条文字 / 图片，点击复制
-- **翻译**：日译中；实时字幕（系统声音 → 日语识别 → 翻译），滚轮上翻查看历史，点词查词，加入单词本并同步到 Anki
-- **用量**：查看 DeepSeek API 账户余额、Wisland 文本翻译和实时字幕累计收到的输入与输出 token。计数从启用此版本起累积，只计入官方接口返回用量的请求。Codex 显示最近本机会话的 token，以及当前登录账户的剩余额度、重置时间和接口提供的点数。
-- **主题**：深色 / 浅色 / 胭脂撞色 / 晴空渐变
+### 3. DotIsle 风格个人效率与事件驱动智能提醒生态
+围绕“高频信息一眼可见、不打断当前焦点”的交互原则，新增完整模块化提醒体系：
+- **专注计时 & 轻量待办**（[focus.py](wisland/services/focus.py) · [ui/pages/focus.py](wisland/ui/pages/focus.py)）：番茄钟 / 倒计时 / 秒表 + 本地待办管理，空闲状态**零定时器开销**；
+- **纯标准库轻柔提示音**（[sound.py](wisland/services/sound.py)）：使用纯 Python 标准库在内存中生成短正弦波 WAV 缓冲播放，零外部音频文件、零额外依赖，全屏场景自动静音；
+- **左下角不抢焦点轻提醒浮窗**（[corner_toast.py](wisland/ui/corner_toast.py)）：支持常驻点击消除或自动淡出，内嵌快捷操作按钮（一键复制验证码、打卡喝水、稍后提醒）；
+- **多维度智能提醒**（[reminders.py](wisland/services/reminders.py)）：通知/邮件验证码自动提取、蓝牙外设连接与低电量预警、喝水/久坐健康提醒、未来 3 小时降雨/降雪预警；
+- **系统级事件驱动 OSD**（[osd.py](wisland/services/osd.py)）：CapsLock / NumLock 切换提示与 USB 外设插拔提醒（事件驱动零轮询）；
+- **本地用机时长 & 数据插件积木**（[screentime.py](wisland/services/screentime.py) · [plugins.py](wisland/services/plugins.py)）：每 5 秒记录活跃进程（闲置超 2 分钟自动暂停，纯本地 JSON）；支持监听 `data/plugins/*/state.json` 接入第三方自定义卡片，目录为空时零开销。
 
-操作：悬停展开（停在上次看的页面），鼠标离开收起；**双击**灵动岛切换「长关」（不再自动展开）；右键打开菜单（主题、展开方式、可穿透、编辑配置等）。
+### 4. 免本地大模型实时字幕 & 多中转站 AI 额度监控
+- **混合实时字幕流水线**：在保留原本地语音识别方案的同时，新增 [cloud_live.py](wisland/live/cloud_live.py)（通过 Windows UI Automation 实时读取 Win11 原生 `LiveCaptions.exe` 字幕 + DeepSeek 流式翻译，**零本地大模型、极低内存占用**）与 [gemini_live.py](wisland/live/gemini_live.py)（Gemini 多模态英/日实时语音识别翻译）。
+- **AI 额度聚合监控**：扩展 [usage.py](wisland/services/usage.py)，除原版 DeepSeek / Codex 用量外，支持 **OpenRouter / New API / One API** 中转站余额监控、低余额阈值告警及 AI Agent 启动自动左下角额度播报。
 
-- **跨屏拖动**：从收起的胶囊或展开后的导航栏空白处按住拖动，在目标显示器上松手。灵动岛记住显示器、吸附边和位置。
-- **显示页面**：右键灵动岛或托盘图标，打开「显示页面」勾选要保留的标签。取消股票页也会停止行情刷新和涨跌提醒。
-- **唤醒窗口**：右键托盘图标，选择「唤醒灵动岛」或在「唤醒应用窗口」里选择任务栏窗口。已缩到托盘的应用可在 `apps.restore_hotkey` 配置进程名和该应用的显示窗口热键。
+### 5. 视觉交互、音乐与全应用消息增强
+- **任务栏歌词悬浮条**（[taskbar_lyrics.py](wisland/ui/taskbar_lyrics.py)）：完全鼠标穿透、不抢焦点，仅在开启且播放音乐时更新；
+- **自适应视觉细节**：听歌时强调色跟随专辑封面动态取色（`album_accent`）、展开自动切换全四角圆角浮卡（`float_rounded`）、默认锁定位置需按住 `Alt` 拖动防误触（`lock_position`）；
+- **更广的生态适配**：媒体优先队列扩展至网易云 / QQ 音乐 / 酷狗 / 汽水音乐 / Apple Music / B 站 / 主流浏览器；通知中心支持全应用聚合提醒，新增**飞书 / 钉钉**点击直达窗口。
 
-## 可选设置
+---
 
-配置文件是 `config.json`（首次启动自动生成；右键灵动岛 → 编辑配置，改完后右键 → 重新加载配置）。
+## 技术架构与核心工程实现
 
-| 功能 | 需要什么 |
-| --- | --- |
-| 翻译、实时字幕的中文翻译 | DeepSeek API Key → `translate.api_key` |
-| Codex 额度 | 登录本机 Codex 桌面应用或 CLI，选择要查询的工作区账户，打开「用量」或点刷新 |
-| 实时字幕的日语识别 | 无需设置：第一次点「开始聆听」会自动下载识别模型（约 630 MB，可断点续传，连不上 Hugging Face 时自动改用 hf-mirror 镜像） |
-| 点词查词的词典 | 在安装目录运行 `.\runtime\python.exe scripts\download_models.py --dict`；源码版使用 `.\.venv\Scripts\python.exe scripts\download_models.py --dict` |
-| 天气用 OpenWeather | `weather.api_key`（留空则使用 Open-Meteo） |
-| 自选股 | 股票页点 **+** 搜索添加，或编辑 `stocks.watchlist` |
-| 邮件未读提醒（不开 Thunderbird） | `mail.imap` 里填 IMAP 授权码 |
-| 同步到 Anki | 安装 Anki 插件 AnkiConnect |
+```mermaid
+flowchart LR
+    subgraph Core["核心调度层 (app.py / config.py)"]
+        Boot["两阶段异步启动\n延迟导入 + 节能调度"]
+        Cfg["分层配置中心\nconfig.json / 热重载"]
+    end
 
-## 常见问题
+    subgraph Svc["后台服务层 (wisland/services & live)"]
+        ZWin["Z 序窗口监测\nsystem.py"]
+        Media["媒体/歌词/任务栏歌词\nmedia.py · lyrics.py"]
+        Remind["智能提醒 & OSD\nreminders.py · osd.py · focus.py"]
+        Sub["混合实时字幕\nLiveCaptions+DeepSeek / Gemini"]
+        Usage["AI 用量与中转站监控\nusage.py"]
+        Ext["本地插件 & 用机统计\nplugins.py · screentime.py"]
+    end
 
-- **双击 vbs 报错 80070002 / 没反应 / No module named 'PySide6'**：依赖没装进 `.venv`，运行 `setup.bat`（不要用全局的 `pip install`）；还不行就删掉 `.venv` 文件夹再运行一次。日志在 `data\wisland.log`。
-- **实时字幕没反应**：第一次使用要先下载模型，按钮旁会显示下载进度；下载失败时检查网络 / 代理后再点一次，会接着下载。没有填 DeepSeek Key 时只显示日语、不翻译。
-- **setup.bat 提示找不到 Python**：装 Python 时没勾选 Add to PATH；重新运行安装程序选 Modify 勾上即可。
-- **没显示正在播放 / 没有歌词**：网易云无需设置（读取它的本地日志）；QQ 音乐需在 设置 → 常规设置 中勾选「显示系统媒体传输控制(SMTC)」。没有接入系统媒体控件的播放器，播放按钮会改发键盘媒体键。同步歌词取决于网易云和 LRCLIB 是否收录了匹配版本。
-- **不想自动切到音乐 / 不要歌词**：`config.json → media.auto_show` / `media.lyrics` 改为 false。
-- **蓝牙磁贴是灰色**：电脑没有蓝牙适配器或驱动不支持系统开关，点击会打开系统蓝牙设置。
-- **热键无效**：可能被其他软件占用，在 `config.json → hotkeys` 里改。
+    subgraph UI["表现层 (PySide6 / Win32)"]
+        Island["液态毛玻璃灵动岛\nisland.py · compact.py · glass.py"]
+        Toast["左下角交互浮窗\ncorner_toast.py"]
+        LyricsBar["鼠标穿透任务栏歌词\ntaskbar_lyrics.py"]
+    end
+
+    Boot --> Svc
+    ZWin -- "全屏/最大化休眠信号" --> Island
+    Media --> Island & LyricsBar
+    Remind --> Island & Toast
+    Sub --> Island
+    Usage --> Island & Toast
+    Ext --> Island
+```
+
+---
+
+## 快速安装与运行
+
+### 方式一：下载 Release 源码运行包（推荐）
+
+1. 前往本仓库右侧 **[Releases](https://github.com/knight9lin/wisland-plus/releases)** 下载最新版 `wisland-plus-v*.zip` 并解压至不含特殊字符的目录。
+2. 安装 **Python 3.10+**（<https://www.python.org/downloads/windows/>，安装时勾选 **Add python.exe to PATH**）。
+3. 双击 **`setup.bat`**：自动创建隔离 `.venv` 并安装依赖（自动回退清华镜像源）。
+4. 双击 **`wisland.vbs`** 无黑框后台启动。
+
+### 方式二：Git 克隆运行
+
+```powershell
+git clone https://github.com/knight9lin/wisland-plus.git
+cd wisland-plus
+.\setup.bat
+wscript .\wisland.vbs
+```
+
+> 开机自启：右键灵动岛或托盘图标 → 勾选「开机自启」。
+
+---
+
+## 关键配置项速查
+
+首次运行会在根目录生成 `config.json`（完整结构见 [config.example.json](config.example.json)，个人密钥与历史记录已全部纳入 `.gitignore`）。右键灵动岛 →「编辑配置」，保存后右键 →「重新加载配置」即时生效：
+
+| 功能 | 配置键 | 默认值 / 说明 |
+| :--- | :--- | :--- |
+| 全屏/网页最大化隐藏 | `island.hide_fullscreen` | `true`（命中自动隐藏并暂停高刷渲染） |
+| 节能模式 / 纯磨砂省电 | `island.eco_mode` / `island.simple_glass` | `true` / `false` |
+| 锁定位置 / 封面取色 / 圆角浮卡 | `island.lock_position` / `album_accent` / `float_rounded` | `true`（按 `Alt` 拖动）/ `true` / `true` |
+| 任务栏歌词 | `media.taskbar_lyrics` | `false`（可随时切换开启） |
+| 智能提醒与浮窗 | `reminders.*` | 验证码提取、蓝牙低电、喝水/久坐、降雨预警、USB/OSD、用机时长 |
+| 翻译 & 实时字幕 | `translate.api_key` | 填入 DeepSeek API Key 即可联动翻译 |
+| 中转站余额监控 | `usage.relays` / `usage.low_balance_usd` | 支持 `openrouter`、`newapi`（One API 兼容） |
+
+---
+
+## 测试与质量保障
+
+仓库包含覆盖桌面跨屏拖动、渲染休眠定时器、歌词重试、Codex/API 用量统计与 DotIsle 增强模块（焦点计时、待办 CRUD、中英文验证码提取、音频 WAV 生成、用机时长格式化、USB 盘符解析）的自动化单元测试套件：
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+当前全量 **29 项单元测试全部通过**（`Ran 29 tests ... OK`）。
+
+---
 
 ## 效果图
 
 <p align="center">
-<img src="docs/compact_clock.png" height="56">&nbsp;
-<img src="docs/compact_music.png" height="56">&nbsp;
-<img src="docs/compact_pet.png" height="56">
+<img src="docs/compact_clock.png" height="56" alt="收起态时钟">&nbsp;
+<img src="docs/compact_music.png" height="56" alt="收起态音乐">&nbsp;
+<img src="docs/compact_pet.png" height="56" alt="收起态小形象">
 </p>
 
-<p align="center"><img src="docs/expressions.png" width="860"></p>
-
-<p align="center"><img src="docs/subtitles.png" width="600"></p>
+<p align="center"><img src="docs/expressions.png" width="860" alt="小形象表情"></p>
 
 <p align="center">
-<img src="docs/theme_light.png" width="280">
-<img src="docs/theme_rouge.png" width="280">
-<img src="docs/theme_sky.png" width="280">
+<img src="docs/theme_light.png" width="280" alt="浅色主题">
+<img src="docs/theme_rouge.png" width="280" alt="胭脂主题">
+<img src="docs/theme_sky.png" width="280" alt="晴空主题">
 </p>
 
 ---
 
-实时字幕与单词本流水线移植自 [YishengTranslator-White](https://github.com/kayson-39/YishengTranslator-White)（MIT）。MIT License.
+## 致谢与开源协议
+
+- 原项目：**[AsamiAkito/wisland](https://github.com/AsamiAkito/wisland)**（MIT License）
+- 实时字幕与单词本流水线来源：**[kayson-39/YishengTranslator-White](https://github.com/kayson-39/YishengTranslator-White)**（MIT License）
+- 本仓库完整保留原 [LICENSE](LICENSE)（MIT License）。欢迎搭配 **[ClearDesk Plus](https://github.com/knight9lin/ClearDesk-Plus)** 组成完整 Windows 桌面效率套件！

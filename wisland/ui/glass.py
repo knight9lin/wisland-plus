@@ -130,6 +130,11 @@ class Backdrop(QtCore.QObject):
     def luminance(self):
         return self.state[2]
 
+    def pause(self):
+        """暂停后台截屏采样，让采样线程进入零占用等待。"""
+        with self._lock:
+            self._want = None
+
     def stop(self):
         self._stop = True
         self._wake.set()

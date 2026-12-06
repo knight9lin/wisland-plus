@@ -28,6 +28,15 @@ class _LiveConfig:
         cfg.set("live." + path, value, save)
 
 
+def _gemini_key() -> str:
+    return str(
+        cfg.get("usage.gemini_api_key")
+        or cfg.get("translate.gemini_api_key")
+        or os.getenv("GEMINI_API_KEY")
+        or ""
+    ).strip()
+
+
 def _api_key() -> str:
     key = str(cfg.get("translate.api_key") or "").strip()
     if key:
@@ -44,8 +53,8 @@ def _api_key() -> str:
 class LiveService(QtCore.QObject):
     status = QtCore.Signal(str)
     error = QtCore.Signal(str)
-    partial = QtCore.Signal(str)                 # 正在说的日语（流式草稿）
-    segment = QtCore.Signal(str, str)            # (sid, 日语整句)
+    partial = QtCore.Signal(str)                 # 正在说的原文（流式草稿）
+    segment = QtCore.Signal(str, str)            # (sid, 原文整句)
     live_zh = QtCore.Signal(str, str)            # (sid, 实时译文)
     final_zh = QtCore.Signal(str, str)           # (sid, 最终译文)
     level = QtCore.Signal(float)
@@ -57,14 +66,21 @@ class LiveService(QtCore.QObject):
         self.pipe = None
         self.running = False
         self._dl = None
-        # numpy / sherpa-onnx 导入要 0.5s 以上：启动后在后台预先导入，点「开始聆听」时不卡界面
-        from ..core.bg import run_bg
-        run_bg(lambda: __import__("wisland.live.pipeline"))
+
+    def language(self) -> str:
+        lang = str(cfg.get("live.language", "ja") or "ja").lower()
+        return "en" if lang == "en" else "ja"
+
+    def set_language(self, lang: str):
+        lang = "en" if lang == "en" else "ja"
+        if lang == self.language():
+            return
+        cfg.set("live.language", lang)
+        if self.running:
+            self.stop()
+            QtCore.QTimer.singleShot(350, self.start_listen)
 
     def available(self) -> tuple[bool, str]:
-        from .paths import MODELS
-        if not (MODELS / "parakeet-ja-0.6b-int8").exists() or not (MODELS / "silero_vad.onnx").exists():
-            return False, "缺少识别模型（约 630MB）"
         return True, ""
 
     @property
@@ -82,12 +98,12 @@ class LiveService(QtCore.QObject):
     def start_listen(self):
         if self.running or self.downloading:
             return
-        ok, msg = self.available()
-        if not ok:
-            self._download()
-            return
-        from .pipeline import Pipeline       # 重依赖（numpy / sherpa-onnx）用到时才导入
-        p = Pipeline(_LiveConfig())
+        lang = self.language()
+        ds_key = _api_key()
+        ds_base = str(cfg.get("translate.base_url") or "https://api.deepseek.com").strip()
+        ds_model = str(cfg.get("translate.model") or "deepseek-flash").strip()
+        from .cloud_live import CloudLivePipeline
+        p = CloudLivePipeline(ds_key=ds_key, ds_base=ds_base, ds_model=ds_model, lang=lang)
         p.sig_status.connect(self.status)
         p.sig_error.connect(self.error)
         p.sig_partial.connect(self.partial)

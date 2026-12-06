@@ -6,7 +6,11 @@
     "screen_name": "",
     "hidden_pages": [],
     "theme": "auto",
-    "hide_fullscreen": false,
+    "hide_fullscreen": true,
+    "eco_mode": true,
+    "simple_glass": false,
+    "album_accent": true,
+    "float_rounded": true,
     "hover_expand_ms": 120,
     "collapse_delay_ms": 320,
     "exclude_from_capture": false,
@@ -17,6 +21,7 @@
     "pinned": false,
     "compact_view": "clock",
     "edge_strip": false,
+    "lock_position": true,
     "auto_cycle_s": 30,
     "passthrough": false
   },
@@ -28,9 +33,14 @@
   "media": {
     "auto_show": true,
     "lyrics": true,
+    "taskbar_lyrics": false,
     "netease_log": true,
     "priority": [
       "cloudmusic",
+      "qqmusic",
+      "kugou",
+      "soda",
+      "applemusic",
       "bilibili",
       "chrome",
       "zen",
@@ -39,6 +49,7 @@
     ]
   },
   "notify": {
+    "all_apps": true,
     "toast_apps": {
       "QQ": {
         "name": "QQ",
@@ -51,6 +62,22 @@
       "Weixin": {
         "name": "微信",
         "kind": "wechat"
+      },
+      "Feishu": {
+        "name": "飞书",
+        "kind": "feishu"
+      },
+      "Lark": {
+        "name": "飞书",
+        "kind": "feishu"
+      },
+      "DingTalk": {
+        "name": "钉钉",
+        "kind": "dingtalk"
+      },
+      "Alibaba.DingTalk": {
+        "name": "钉钉",
+        "kind": "dingtalk"
       }
     },
     "flash_processes": {
@@ -66,6 +93,18 @@
         "name": "QQ",
         "kind": "qq"
       },
+      "feishu.exe": {
+        "name": "飞书",
+        "kind": "feishu"
+      },
+      "lark.exe": {
+        "name": "飞书",
+        "kind": "feishu"
+      },
+      "dingtalk.exe": {
+        "name": "钉钉",
+        "kind": "dingtalk"
+      },
       "thunderbird.exe": {
         "name": "邮件",
         "kind": "mail"
@@ -74,8 +113,30 @@
     "open": {
       "qq": "",
       "wechat": "",
+      "feishu": "",
+      "dingtalk": "",
       "mail": ""
     }
+  },
+  "reminders": {
+    "corner_toast": true,
+    "toast_sticky": true,
+    "code_enabled": true,
+    "bluetooth_enabled": true,
+    "bluetooth_low_pct": 20,
+    "water_enabled": false,
+    "water_interval_min": 45,
+    "water_goal_ml": 2000,
+    "water_cup_ml": 250,
+    "sit_enabled": false,
+    "sit_interval_min": 60,
+    "sound_enabled": true,
+    "osd_enabled": true,
+    "usb_enabled": true,
+    "rain_alert": true,
+    "screentime_enabled": true,
+    "agent_quota_toast": true,
+    "plugins_enabled": true
   },
   "stocks": {
     "watchlist": [
@@ -166,6 +227,10 @@
   },
   "clipboard": {
     "max": 10
+  },
+  "usage": {
+    "relays": [],
+    "low_balance_usd": 1.0
   },
   "launcher": [
     {

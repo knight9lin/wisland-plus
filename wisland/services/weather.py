@@ -22,7 +22,6 @@ import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
-import httpx
 from PySide6 import QtCore
 
 from wisland.core.bg import run_bg, ui
@@ -215,6 +214,81 @@ def parse(cur: dict, fc: dict | None) -> dict:
     return out
 
 
+def _wttr_icon(code: str, day: bool = True) -> str:
+    c = int(code or 113)
+    if c == 113:
+        base = "01"
+    elif c == 116:
+        base = "02"
+    elif c in (119, 122):
+        base = "03"
+    elif c in (143, 248, 260):
+        base = "50"
+    elif c in (200, 386, 389, 392, 395):
+        base = "11"
+    elif c in (179, 182, 185, 227, 230, 323, 326, 329, 332, 335, 338, 350, 368, 371, 374, 377):
+        base = "13"
+    elif c in (176, 263, 266, 293, 296, 353):
+        base = "09"
+    else:
+        base = "10"
+    return base + ("d" if day else "n")
+
+
+def parse_wttr(j: dict, city_name: str = "") -> dict:
+    """wttr.in?format=j1&lang=zh -> 与 parse() 相同结构（直连备用源，免梯子）。"""
+    cur = (j.get("current_condition") or [{}])[0]
+    days = j.get("weather") or []
+    d0 = days[0] if days else {}
+    desc_list = cur.get("lang_zh") or cur.get("weatherDesc") or [{}]
+    desc = str((desc_list[0] if desc_list else {}).get("value") or "").strip()
+    now_h = datetime.now().hour
+    is_day = 6 <= now_h < 19
+    icon = _wttr_icon(cur.get("weatherCode"), is_day)
+    out = {
+        "ok": True, "error": "", "city": city_name, "name": city_name,
+        "temp": float(cur.get("temp_C") or 0),
+        "feels_like": float(cur.get("FeelsLikeC") or cur.get("temp_C") or 0),
+        "desc": desc or "多云", "icon": icon,
+        "humidity": int(float(cur.get("humidity") or 0)),
+        "wind": round(float(cur.get("windspeedKmph") or 0) / 3.6, 1),
+        "wind_deg": int(float(cur.get("winddirDegree") or 0)),
+        "sunrise": None, "sunset": None,
+        "pressure": int(float(cur.get("pressure") or 0)),
+        "visibility": int(float(cur.get("visibility") or 10) * 1000),
+        "clouds": int(float(cur.get("cloudcover") or 0)),
+        "temp_min": float(d0.get("mintempC")) if d0.get("mintempC") is not None else None,
+        "temp_max": float(d0.get("maxtempC")) if d0.get("maxtempC") is not None else None,
+        "tz_offset": 28800, "hourly": [], "daily": [], "time": time.time(),
+    }
+    now_ts = time.time()
+    for day in days[:2]:
+        date_s = day.get("date") or ""
+        for h in (day.get("hourly") or []):
+            try:
+                hh = int(h.get("time") or 0) // 100
+                ts = datetime.strptime(date_s, "%Y-%m-%d").replace(hour=min(23, hh)).timestamp()
+            except Exception:  # noqa: BLE001
+                continue
+            if ts >= now_ts - 1800 and len(out["hourly"]) < 8:
+                out["hourly"].append({
+                    "time": ts,
+                    "temp": float(h.get("tempC") or 0),
+                    "icon": _wttr_icon(h.get("weatherCode"), 6 <= hh < 19),
+                    "pop": float(h.get("chanceofrain") or 0) / 100.0,
+                })
+    for day in days[:5]:
+        hs = day.get("hourly") or []
+        mid = hs[len(hs) // 2] if hs else {}
+        out["daily"].append({
+            "date": day.get("date") or "",
+            "min": float(day.get("mintempC")) if day.get("mintempC") is not None else None,
+            "max": float(day.get("maxtempC")) if day.get("maxtempC") is not None else None,
+            "icon": _wttr_icon(mid.get("weatherCode"), True),
+        })
+    return out
+
+
 class WeatherService(QtCore.QObject):
     """多城市天气。cities_updated(list) 每个城市一份 parse() 结果（含 name / index）；
     updated(dict) 只发第一个城市（灵动岛收起态显示它）。"""
@@ -225,13 +299,22 @@ class WeatherService(QtCore.QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         ui(lambda: None)
-        self._client = httpx.Client(timeout=httpx.Timeout(12.0, connect=6.0), follow_redirects=True)
+        # 延迟在后台线程首次请求时再导入并初始化 httpx，避免阻塞主线程冷启动约 550ms
+        self._http = None
         self._busy = False
         self._again = False
         self.last: dict = {}
         self.cities_data: list[dict] = []
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self.refresh)
+
+    @property
+    def _client(self):
+        if self._http is None:
+            import httpx
+            self._http = httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0),
+                                      follow_redirects=True, trust_env=False)
+        return self._http
 
     # ---------- 城市列表 ----------
     def cities(self) -> list[dict]:
@@ -355,9 +438,20 @@ class WeatherService(QtCore.QObject):
         d["name"] = d["city"] = c.get("name") or ""
         return d
 
+    def _fetch_wttr(self, c: dict) -> dict:
+        lat, lon = c.get("lat"), c.get("lon")
+        q = f"{lat},{lon}" if (lat not in (None, "") and lon not in (None, "")) else (c.get("q") or c.get("name") or "Shanghai")
+        r = self._client.get(f"https://wttr.in/{q}", params={"format": "j1", "lang": "zh"},
+                             headers={"User-Agent": "curl/8.0"})
+        r.raise_for_status()
+        return parse_wttr(r.json(), c.get("name") or str(q))
+
     def _fetch_one(self, key: str, c: dict) -> dict:
         if not key:
-            return self._fetch_open_meteo(c)
+            try:
+                return self._fetch_open_meteo(c)
+            except Exception:  # noqa: BLE001
+                return self._fetch_wttr(c)
         p = self._params(key, c)
         r = self._client.get(API + "/weather", params=p)
         r.raise_for_status()
@@ -415,6 +509,7 @@ class WeatherService(QtCore.QObject):
 
     @staticmethod
     def _friendly(e: Exception) -> str:
+        import httpx
         if isinstance(e, httpx.HTTPStatusError):
             code = e.response.status_code
             return {401: "OpenWeather API Key 无效（新 Key 需等待最多 2 小时生效）",

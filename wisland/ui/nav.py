@@ -162,12 +162,16 @@ class NavBar(QtWidgets.QWidget):
             self._hover_i = i
             self.setCursor(Qt.CursorShape.PointingHandCursor if i >= 0 else Qt.CursorShape.ArrowCursor)
             self._kick()
-        if self._press_pos is not None and (e.position().toPoint() - self._press_pos).manhattanLength() > 4:
-            # 在空白处按住并移动 -> 立即拖动灵动岛
-            self._press_pos = None
-            self.drag_requested.emit(QtGui.QCursor.pos())
+        if self._press_pos is not None:
+            if not (e.buttons() & Qt.MouseButton.LeftButton):
+                self._press_pos = None
+            elif (e.position().toPoint() - self._press_pos).manhattanLength() > 6:
+                # 在空白处按住并移动 -> 立即拖动灵动岛
+                self._press_pos = None
+                self.drag_requested.emit(QtGui.QCursor.pos())
 
     def leaveEvent(self, e):
+        self._press_pos = None
         if self._hover_i >= 0:
             self.hover[self._hover_i].to(0)
             self._hover_i = -1

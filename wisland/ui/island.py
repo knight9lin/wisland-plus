@@ -261,6 +261,7 @@ class Island(QtWidgets.QWidget):
         self._out_since = None
         self._press: QtCore.QPointF | None = None
         self._fs_hidden = False
+        self._manual_wake = False
         self._prev_fg = None
         self._registered_hotkeys: dict[int, str] = {}
         self._rhook = _RightClickHook(self)
@@ -298,12 +299,15 @@ class Island(QtWidgets.QWidget):
         self.nav.set_current(self._page_key)
         self.stack.setCurrentWidget(self.page_by_key[self._page_key])
 
-        # ---- 计时器 ----
+        # ---- 计时器（120Hz 高刷） ----
         self.timer = QtCore.QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.timer.setInterval(16)
+        self.timer.setInterval(8)
         self.timer.timeout.connect(self._tick)
-        self.poll = QtCore.QTimer(self, interval=25, timeout=self._poll_hover)
+        self.poll = QtCore.QTimer(self, interval=16, timeout=self._poll_hover)
+        self._clock_min = -1
+        self._clock_timer = QtCore.QTimer(self, interval=1000, timeout=self._tick_clock)
+        self._clock_timer.start()
         self.lp_timer = QtCore.QTimer(self, singleShot=True, interval=420, timeout=self._long_press)
         self._click_timer = QtCore.QTimer(self, singleShot=True, timeout=self._single_click)
         self._dbl_filter = _BlankDoubleClick(self)
@@ -408,8 +412,8 @@ class Island(QtWidgets.QWidget):
             self.compact_a.to(0, 900, 1.0)
             self.poke.snap(0.0)                       # 展开时清掉按压形变
             w, h = self.target_size()
-            self.sw.to(w, 420, 0.62)
-            self.sh.to(h, 420, 0.62)
+            self.sw.to(w, 540, 0.72)
+            self.sh.to(h, 540, 0.72)
             self.content_a.snap(0)
             tw, th = self.target_size()
             self.content.setGeometry(self._content_rect(tw, th))   # 先隐藏，形状长大后再显示
@@ -430,6 +434,7 @@ class Island(QtWidgets.QWidget):
         if self.passthrough():
             self._apply_passthrough()
         self.locks.discard("pin")
+        self._manual_wake = False
         self.pages[self.stack.currentIndex()].on_hide()
         if cfg.get("island.last_tab") != self._page_key:
             cfg.set("island.last_tab", self._page_key)          # 下次（包括重启后）打开仍是这一页
@@ -438,6 +443,12 @@ class Island(QtWidgets.QWidget):
 
     def toggle(self, page: str | None = None):
         if page and page not in self.nav.keys():
+            return
+        if self._fs_hidden:
+            self._manual_wake = True
+            self.set_fullscreen_hidden(False)
+            self.expand(page)
+            self.locks.add("pin")
             return
         if self.expanded and (page is None or page == self._page_key):
             if self.pinned():
@@ -495,9 +506,25 @@ class Island(QtWidgets.QWidget):
         return
 
     # ================================================================ 拖动
+    def position_locked(self) -> bool:
+        return bool(cfg.get("island.lock_position", True))
+
+    def set_position_locked(self, on: bool):
+        cfg.set("island.lock_position", bool(on))
+
+    def _can_drag(self) -> bool:
+        if not self.position_locked():
+            return True
+        return bool(user32.GetAsyncKeyState(0x12) & 0x8000)  # VK_MENU (Alt)
+
     def begin_drag(self, gpos: QtCore.QPoint | None = None):
-        if self.mode == "drag" or self.passthrough():
+        if self.mode == "drag" or self.passthrough() or not self._can_drag():
+            self._press = None
             return
+        if not (user32.GetAsyncKeyState(0x01) & 0x8000):
+            self._press = None
+            return
+        self._press = None
         gpos = QtCore.QPointF(gpos or QtGui.QCursor.pos())
         c = self.body.center() + QtCore.QPointF(self._win_origin)
         if self.expanded:
@@ -590,23 +617,77 @@ class Island(QtWidgets.QWidget):
         if self.timer.interval() != interval:
             self.timer.setInterval(interval)
 
+    def _active_interval(self) -> int:
+        # 节能模式用 60Hz (16ms) 兼顾丝滑与老电脑 CPU；关闭节能时恢复 120Hz (8ms)
+        return 16 if self.eco_mode() else 8
+
     def _kick(self):
+        if getattr(self, "_fs_hidden", False):
+            return
+        iv = self._active_interval() if callable(getattr(self, "_active_interval", None)) else 16
         if not self.timer.isActive():
-            self._set_frame_interval(16)
+            self._set_frame_interval(iv)
             self._last = time.perf_counter()
             self.timer.start()
         elif self.mode != "anchored" or not (self.sw.rest and self.sh.rest and self.poke.rest):
-            # 从空闲态进入展开、拖动或按压时，立即恢复动画的原定帧率。
-            self._set_frame_interval(16)
+            self._set_frame_interval(iv)
+
+    def eco_mode(self) -> bool:
+        return bool(cfg.get("island.eco_mode", True))
+
+    def set_eco_mode(self, on: bool):
+        cfg.set("island.eco_mode", bool(on))
+        if not on:
+            if self.poll.interval() != 16:
+                self.poll.setInterval(16)
+        self._kick()
+
+    def simple_glass(self) -> bool:
+        return bool(cfg.get("island.simple_glass", False))
+
+    def float_rounded(self) -> bool:
+        return bool(cfg.get("island.float_rounded", True))
+
+    def set_float_rounded(self, on: bool):
+        cfg.set("island.float_rounded", bool(on))
+        self._update_geometry(force=True)
+        self._kick()
+
+    def set_simple_glass(self, on: bool):
+        cfg.set("island.simple_glass", bool(on))
+        if on:
+            self.backdrop.pause()
+            self._bd_prev = None
+        self.update()
+        self._kick()
+
+    def hide_fullscreen(self) -> bool:
+        return bool(cfg.get("island.hide_fullscreen", True))
+
+    def set_hide_fullscreen(self, on: bool):
+        cfg.set("island.hide_fullscreen", bool(on))
+        if not on and self._fs_hidden:
+            self.set_fullscreen_hidden(False)
+
+    def _tick_clock(self):
+        """节能休眠时每秒极轻量检查分钟变化，确保时钟准点刷新。"""
+        if self._fs_hidden or self.expanded or self.timer.isActive():
+            return
+        m = int(time.time() // 60)
+        if m != self._clock_min:
+            self._clock_min = m
+            self.update()
 
     def _needs_frames(self) -> bool:
         if self.mode != "anchored" or self.drips or self._bd_prev is not None:
             return True
-        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s):
+        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.poke):
             if not s.rest:
                 return True
         if not self.expanded and not self._fs_hidden and not self.edge_strip:
-            return True                  # 收起态：常态动画（圆角呼吸 + 边缘流光）持续运行
+            if self.eco_mode():
+                return self.compact.busy()
+            return True                  # 非节能态：常态动画（圆角呼吸 + 边缘流光）持续运行
         return False
 
     def _tick(self):
@@ -702,14 +783,14 @@ class Island(QtWidgets.QWidget):
                 self.veil.update()
 
         self._update_geometry()
+        iv = self._active_interval()
         if not self._needs_frames() and self.mode == "anchored":
             self.timer.stop()
-            self._set_frame_interval(16)
+            self._set_frame_interval(iv)
         elif self.mode == "anchored" and self.sw.rest and self.sh.rest and self.poke.rest and not self.expanded:
-            # 只有常态动画：表情 / 音乐律动 / 提醒时 60fps，空闲（只有圆角呼吸）时 30fps
-            self._set_frame_interval(16 if self.compact.busy() else 33)
+            self._set_frame_interval(iv if self.compact.busy() else 33)
         else:
-            self._set_frame_interval(16)
+            self._set_frame_interval(iv)
 
     # ================================================================ 形状计算
     def _nearest_edge(self, body: QtCore.QRectF) -> tuple[str, float]:
@@ -743,12 +824,13 @@ class Island(QtWidgets.QWidget):
                 else:
                     w, h = w * (1 - 0.16 * pk), h * (1 + 0.05 * pk)
             a = self._anchor_along(w, h)
-            c = self._center_on_edge(self.edge, a, 0, w, h)
+            expand_gap = 10.0 if (self.expanded and self.float_rounded()) else 0.0
+            c = self._center_on_edge(self.edge, a, expand_gap, w, h)
             if strip and self.edge == "bottom":
                 c.setY(c.y() - 1)
             elif strip and self.edge == "right":
                 c.setX(c.x() - 1)
-            self.neck_edge = self.edge
+            self.neck_edge = None if (self.expanded and self.float_rounded()) else self.edge
         elif self.mode == "snap":
             g = self.gap.x
             if g < 0:                       # 冲过边缘 -> 挤压
@@ -992,8 +1074,17 @@ class Island(QtWidgets.QWidget):
         x0, y0 = (g.left() // q) * q, (g.top() // q) * q
         x1, y1 = -((-(g.right() + 1)) // q) * q, -((-(g.bottom() + 1)) // q) * q
         g = QtCore.QRect(x0, y0, x1 - x0, y1 - y0)
+        if getattr(self, "_fs_hidden", False) or (callable(getattr(self, "simple_glass", None)) and self.simple_glass()):
+            self.backdrop.pause()
+            return
         if moving:
-            interval = 1 / 40
+            # 拖动时保持流畅采样；展开/收起动画期间不以 40fps 抢占 DWM，避免弹出卡顿
+            if self.mode == "drag":
+                interval = 1 / 40
+            elif callable(getattr(self, "eco_mode", None)) and self.eco_mode():
+                interval = 0.5
+            else:
+                interval = 1 / 40
         else:
             fps = max(2.0, float(cfg.get("island.blur_fps", 10)))
             interval = 1 / (fps if self.expanded else min(fps, 3.0))   # 收起静止时身后画面变化不敏感
@@ -1001,12 +1092,20 @@ class Island(QtWidgets.QWidget):
                 # 参与截图时，每次取背景都要临时把自己排除约 17ms：静止时降低频率，
                 # 让截图 / 录屏几乎总能拍到灵动岛（动画、拖动时仍高频刷新）
                 interval = 1 / (1.5 if self.expanded else 1.0)
+            if callable(getattr(self, "eco_mode", None)) and self.eco_mode():
+                # 展开静止交互期间大幅降低后台截屏频率，避免 DWM 回读导致面板内鼠标移动卡顿
+                interval = max(interval, 4.0 if self.expanded else 2.5)
         need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self.scr.geometry())
         self.backdrop.request(self.scr, g, interval, urgent=not self.backdrop.covers(need))
 
     def _on_backdrop(self, changed: bool):
         theme.feed_luminance(self.backdrop.luminance)
         if not changed:
+            return
+        if self.eco_mode() and self.expanded:
+            # 展开动画或静止交互期间直接换背景，不做全窗交叉淡入重绘，彻底消除弹出卡顿
+            self._bd_prev = None
+            self.update()
             return
         if self._bd_shown is not None and self._bd_shown[0] is not self.backdrop.state[0]:
             self._bd_prev = self._bd_shown            # 旧背景淡出、新背景淡入
@@ -1043,6 +1142,17 @@ class Island(QtWidgets.QWidget):
     def _paint_glass(self, p: QtGui.QPainter, path: QtGui.QPainterPath, crossfade: bool = True):
         """毛玻璃底 + 色调 + 光泽（灵动岛本体与内容渐显面纱共用）。"""
         base_opacity = p.opacity()
+        if self.simple_glass():
+            # 纯磨砂模式：不截屏模糊，直接绘制半透明底色，极大降低老电脑 CPU/GPU 占用
+            p.fillPath(path, QtGui.QColor(22, 24, 30, 224) if theme.dark else QtGui.QColor(246, 247, 250, 228))
+            p.fillPath(path, theme.tint_brush(self.body))
+            bb = self.body
+            g = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
+            g.setColorAt(0, QtGui.QColor(255, 255, 255, 22 if not theme.dark else 12))
+            g.setColorAt(0.5, QtGui.QColor(255, 255, 255, 0))
+            g.setColorAt(1, QtGui.QColor(255, 255, 255, 8))
+            p.fillPath(path, g)
+            return
         # 2) 毛玻璃底（新截图与上一张交叉淡入，避免跳变）
         state = self.backdrop.state
         br = self.backdrop.brush_for(state, self._win_origin)
@@ -1121,6 +1231,10 @@ class Island(QtWidgets.QWidget):
             self._hover_since = self._out_since = None
             return
         inside = self._inside(QtGui.QCursor.pos())
+        if self.eco_mode():
+            want_poll = 16 if (inside or self.expanded or not self.poke.rest) else 50
+            if self.poll.interval() != want_poll:
+                self.poll.setInterval(want_poll)
         now = time.monotonic()
         if not self.expanded and not self.edge_strip:
             # 收起时（任何展开方式）：鼠标靠近就把水滴"挤"一下，离开后带回弹地恢复
@@ -1146,14 +1260,28 @@ class Island(QtWidgets.QWidget):
         if abs(self.compact.play_hover - hv) > 0.01:
             self.compact.play_hover += (hv - self.compact.play_hover) * 0.5
             self._kick()
+        on_act_click = (
+            inside and not self.expanded and self.compact.mode() == "activity"
+            and callable((self.compact.activity or {}).get("on_click"))
+        )
+        if on_act_click and not self.passthrough():
+            # 悬停在可点击的通知横幅上：禁止自动展开、显示手型光标、延长停留时间防消失
+            self._hover_since = None
+            if self.cursor().shape() != Qt.CursorShape.PointingHandCursor:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            act = self.compact.activity
+            if act is not None and act.get("until", 0) < now + 1.5:
+                act["until"] = now + 1.5
+            return
+        elif self.cursor().shape() == Qt.CursorShape.PointingHandCursor:
+            self.unsetCursor()
         if on_btn and not self.expanded:
             self._hover_since = None              # 在播放键上停留不展开
             return
-        if inside and self.passthrough():
-            inside = False                        # 可穿透：鼠标视为不在灵动岛上（只响应右键）
+        if inside and self.passthrough() and not self.expanded:
+            inside = False                        # 可穿透：收起态鼠标视为不在灵动岛上（只响应右键）
             self._hover_since = None
-            if not self.expanded:
-                return
+            return
         if inside:
             self._out_since = None
             if not self.expanded and self.expand_mode() != "never":
@@ -1185,11 +1313,15 @@ class Island(QtWidgets.QWidget):
             self.menu_requested.emit(e.globalPosition().toPoint())
 
     def mouseMoveEvent(self, e):
-        # 按住并移动即开始拖动（不需要长按）；固定时不允许拖动
-        if self._press is not None and (e.position() - self._press).manhattanLength() > 4:
-            self.lp_timer.stop()
-            self._press = None
-            self.begin_drag(QtGui.QCursor.pos())
+        # 只有鼠标左键真实处于按住状态时才允许触发拖动，避免点击按钮/弹出菜单后残留 _press 误拖
+        if self._press is not None:
+            if not (e.buttons() & Qt.MouseButton.LeftButton) or not (user32.GetAsyncKeyState(0x01) & 0x8000):
+                self._press = None
+                return
+            if (e.position() - self._press).manhattanLength() > 6:
+                self.lp_timer.stop()
+                self._press = None
+                self.begin_drag(QtGui.QCursor.pos())
 
     def _on_play_button(self, local: QtCore.QPointF) -> bool:
         r = self.compact.play_rect
@@ -1202,9 +1334,21 @@ class Island(QtWidgets.QWidget):
             self._press = None
             self.play_pause_requested.emit()
             return
-        if self._press is not None and self.mode == "anchored" and not self.expanded \
-                and self.expand_mode() != "never":
-            self._click_timer.start(QtWidgets.QApplication.doubleClickInterval())
+        if self._press is not None and self.mode == "anchored" and not self.expanded:
+            if self.compact.mode() == "activity":
+                cb = (self.compact.activity or {}).get("on_click")
+                if callable(cb):
+                    self._press = None
+                    self.compact.activity = None
+                    self.unsetCursor()
+                    self._kick()
+                    try:
+                        cb()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
+            if self.expand_mode() != "never":
+                self._click_timer.start(QtWidgets.QApplication.doubleClickInterval())
         self._press = None
 
     def _single_click(self):
@@ -1241,20 +1385,23 @@ class Island(QtWidgets.QWidget):
 
     def set_passthrough(self, on: bool):
         cfg.set("island.passthrough", bool(on))
-        self._apply_passthrough()
-        if on and self.expanded and not self.pinned():
+        if on and self.pinned():
+            self.set_expand_mode("hover")
+        if on and self.expanded:
             self.collapse()
+        self._apply_passthrough()
         self.passthrough_changed.emit(bool(on))
 
     def _apply_passthrough(self):
-        """穿透 = 鼠标完全穿过（WS_EX_TRANSPARENT），只靠钩子响应右键。"""
+        """穿透 = 收起态鼠标完全穿过（WS_EX_TRANSPARENT），只靠钩子响应右键；
+        展开态恢复可交互，避免与「常驻展开」叠加后卡死无法点击。"""
         hwnd = int(self.winId())
         ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         on = self.passthrough()
-        transparent = on
+        transparent = on and not self.expanded
         ex = (ex | WS_EX_TRANSPARENT) if transparent else (ex & ~WS_EX_TRANSPARENT)
         user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex)
-        if on:
+        if transparent:
             self._rhook.install()
         else:
             self._rhook.remove()
@@ -1402,6 +1549,8 @@ class Island(QtWidgets.QWidget):
         self._fs_hidden = hidden
         if hidden:
             self.collapse()
+            self.backdrop.pause()
+            self.timer.stop()
             self.hide()
         else:
             self.show()

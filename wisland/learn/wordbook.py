@@ -9,8 +9,6 @@ import wave
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
-
 from ..core.config import DATA_DIR
 
 WORDBOOK_DIR = DATA_DIR / "wordbook"
@@ -34,7 +32,8 @@ class Card:
     note: str = ""
 
 
-def save_wav(path: Path, audio: np.ndarray, rate: int = 16000) -> None:
+def save_wav(path: Path, audio, rate: int = 16000) -> None:
+    import numpy as np
     pcm = np.clip(audio.astype(np.float32), -1.0, 1.0)
     peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
     if 0 < peak < 0.5:                       # 系统声音偏小时适当放大

@@ -44,9 +44,26 @@ class Progress(QtWidgets.QWidget, Themed):
         p = self.pos_ + ((time.monotonic() - self.stamp) if self.playing else 0)
         return clamp(p, 0, self.dur) if self.dur else p
 
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.dur > 0:
+            self._drag = True
+            self.pos_ = clamp(e.position().x() / max(1, self.width()), 0, 1) * self.dur
+            self.stamp = time.monotonic()
+            self.update()
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if getattr(self, "_drag", False) and self.dur > 0:
+            self.pos_ = clamp(e.position().x() / max(1, self.width()), 0, 1) * self.dur
+            self.stamp = time.monotonic()
+            self.update()
+            e.accept()
+
     def mouseReleaseEvent(self, e):
         if self.dur > 0:
+            self._drag = False
             self.seek.emit(clamp(e.position().x() / max(1, self.width()), 0, 1) * self.dur)
+            e.accept()
 
     def paintEvent(self, e):
         p = painter(self)
@@ -402,7 +419,7 @@ class PetWidget(QtWidgets.QWidget):
         self.face = PetFace()
         self.scale = scale
         self.setMinimumWidth(round(64 * scale))
-        self._t = QtCore.QTimer(self, interval=16, timeout=self.update)
+        self._t = QtCore.QTimer(self, interval=8, timeout=self.update)
         self._t.setTimerType(Qt.TimerType.PreciseTimer)
         theme.changed.connect(self.update)
 
@@ -460,13 +477,95 @@ class LaunchStrip(QtWidgets.QScrollArea):
         e.accept()
 
 
+class _HwMetric(QtWidgets.QWidget, Themed):
+    """单格硬件指标：左上标签 + 右上数值 + 底部彩色细进度条（参考图样式）。"""
+    def __init__(self, label: str, color: str, parent=None):
+        super().__init__(parent)
+        self.label = label
+        self.color = QtGui.QColor(color)
+        self.value_text = "--"
+        self.ratio = 0.0
+        self.setFixedHeight(30)
+        self._hook_theme()
+
+    def set_metric(self, text: str, ratio: float):
+        r = clamp(float(ratio), 0.0, 1.0)
+        if text != self.value_text or abs(r - self.ratio) > 0.005:
+            self.value_text = text
+            self.ratio = r
+            self.update()
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect())
+        p.setFont(ui_font(11.5))
+        p.setPen(theme.text2())
+        p.drawText(QtCore.QRectF(r.x(), r.y(), r.width() * 0.55, 18),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.label)
+        p.setFont(ui_font(12, W.DemiBold, num=True))
+        p.setPen(theme.text() if self.value_text != "--" else theme.text3())
+        p.drawText(QtCore.QRectF(r.x() + r.width() * 0.4, r.y(), r.width() * 0.6, 18),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self.value_text)
+        by = r.y() + 22
+        bh = 4.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.track())
+        p.drawRoundedRect(QtCore.QRectF(r.x(), by, r.width(), bh), 2, 2)
+        if self.ratio > 0.005:
+            p.setBrush(self.color)
+            p.drawRoundedRect(QtCore.QRectF(r.x(), by, max(bh, r.width() * self.ratio), bh), 2, 2)
+
+
+class HwStatsPanel(QtWidgets.QWidget):
+    """主页底部 2x4 硬件状态条（功耗/电费/鼠标/键盘 + CPU/显卡/显卡温度/内存）。"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.m_power = _HwMetric("功耗", "#38bdf8")
+        self.m_cost = _HwMetric("电费", "#facc15")
+        self.m_mouse = _HwMetric("鼠标", "#34d399")
+        self.m_kbd = _HwMetric("键盘", "#34d399")
+        self.m_cpu = _HwMetric("CPU", "#3b82f6")
+        self.m_gpu = _HwMetric("显卡", "#a855f7")
+        self.m_temp = _HwMetric("显卡温度", "#f59e0b")
+        self.m_mem = _HwMetric("内存", "#22c55e")
+        g = QtWidgets.QGridLayout(self)
+        g.setContentsMargins(4, 2, 4, 0)
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(6)
+        row1 = (self.m_power, self.m_cost, self.m_mouse, self.m_kbd)
+        row2 = (self.m_cpu, self.m_gpu, self.m_temp, self.m_mem)
+        for col, w in enumerate(row1):
+            g.addWidget(w, 0, col)
+        for col, w in enumerate(row2):
+            g.addWidget(w, 1, col)
+        self.setFixedHeight(70)
+
+    def apply(self, d: dict):
+        pw = d.get("power_w")
+        self.m_power.set_metric(f"≈{pw}W" if pw is not None else "--", (pw or 0) / 140.0)
+        cost = d.get("cost_rmb")
+        self.m_cost.set_metric(f"¥{cost:.2f}" if cost is not None else "--", min(1.0, (cost or 0) / 2.0))
+        mb = d.get("mouse_bat")
+        self.m_mouse.set_metric(f"{mb}%" if mb is not None else "--", (mb or 0) / 100.0)
+        kb = d.get("kbd_bat")
+        self.m_kbd.set_metric(f"{kb}%" if kb is not None else "--", (kb or 0) / 100.0)
+        cpu = d.get("cpu")
+        self.m_cpu.set_metric(f"{cpu}%" if cpu is not None else "--", (cpu or 0) / 100.0)
+        gpu = d.get("gpu")
+        self.m_gpu.set_metric(f"{gpu}%" if gpu is not None else "--", (gpu or 0) / 100.0)
+        gt = d.get("gpu_temp")
+        self.m_temp.set_metric(f"{gt}°" if gt is not None else "--", (gt or 0) / 95.0)
+        mem = d.get("mem")
+        self.m_mem.set_metric(f"{mem}%" if mem is not None else "--", (mem or 0) / 100.0)
+
+
 class HomePage(Page):
-    key, glyph, title, height = "home", G.HOME, "主页", 240
+    key, glyph, title, height = "home", G.HOME, "主页", 316
 
     def __init__(self, ctx):
         super().__init__(ctx)
         self.media = MediaCard(ctx)
-        self.media.setFixedHeight(156)
+        self.media.setFixedHeight(152)
         self.a_pin = Action(G.UNPIN, "保持展开")
         self.a_pt = Action(G.POINTER, "可穿透")
         self.a_mute = Action(G.VOLUME, "静音")
@@ -486,11 +585,39 @@ class HomePage(Page):
         self.strip = LaunchStrip()
         self.launch_row = self.strip.row
         self.build_launcher()
+        self.hw = HwStatsPanel()
+        self._hw_busy = False
+        self._hw_timer = QtCore.QTimer(self, interval=3000, timeout=self._poll_hw)
         self.pet = PetWidget()
         # 播放卡贴左、四个按钮贴右，各自收窄；中间整块留给小形象
         self.media.setFixedWidth(200)
-        lay = vbox(hbox(self.media, (self.pet, 1), gw, spacing=12), self.strip, spacing=8)
+        lay = vbox(hbox(self.media, (self.pet, 1), gw, spacing=12), self.strip, self.hw, spacing=6)
         self.setLayout(lay)
+
+    def _poll_hw(self):
+        if self._hw_busy:
+            return
+        from ...core.bg import run_bg
+        from ...services.system import sample_hw_snapshot
+        self._hw_busy = True
+
+        def done(d):
+            self._hw_busy = False
+            self.hw.apply(d)
+
+        def err(_e):
+            self._hw_busy = False
+
+        run_bg(sample_hw_snapshot, on_done=done, on_error=err)
+
+    def on_show(self):
+        super().on_show()
+        QtCore.QTimer.singleShot(180, lambda: self.active and self._poll_hw())
+        self._hw_timer.start()
+
+    def on_hide(self):
+        super().on_hide()
+        self._hw_timer.stop()
 
     def build_launcher(self):
         while self.launch_row.count():
@@ -503,7 +630,7 @@ class HomePage(Page):
 
     def _open(self, path, exe=None, args=None):
         res = self.ctx.windows.open_or_focus(path, exe, args)
-        if res == "focused" and self.island:
+        if res in ("focused", "launched") and self.island:
             self.island.collapse()
 
     def _toggle_live(self):
@@ -566,15 +693,42 @@ class AppTile(Hoverable):
 
 
 class HistoryList(QtWidgets.QWidget, Themed):
+    row_clicked = QtCore.Signal(dict)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rows: list[dict] = []
+        self._hover_i = -1
+        self.setMouseTracking(True)
         self._hook_theme()
 
     def set_rows(self, rows):
         self.rows = rows[:30]
         self.setFixedHeight(max(30, len(self.rows) * 30))
         self.update()
+
+    def mouseMoveEvent(self, e):
+        idx = int(e.position().y() // 30)
+        idx = idx if 0 <= idx < len(self.rows) else -1
+        if idx != self._hover_i:
+            self._hover_i = idx
+            if idx >= 0:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
+            self.update()
+
+    def leaveEvent(self, e):
+        if self._hover_i != -1:
+            self._hover_i = -1
+            self.unsetCursor()
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            idx = int(e.position().y() // 30)
+            if 0 <= idx < len(self.rows):
+                self.row_clicked.emit(dict(self.rows[idx]))
 
     def paintEvent(self, e):
         p = painter(self)
@@ -585,6 +739,10 @@ class HistoryList(QtWidgets.QWidget, Themed):
             return
         for i, r in enumerate(self.rows):
             y = i * 30
+            if i == self._hover_i:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(theme.hover())
+                p.drawRoundedRect(QtCore.QRectF(2, y + 1, self.width() - 4, 28), 8, 8)
             col = KIND_COLORS.get(r.get("kind"), KIND_COLORS["other"])
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(col)
@@ -593,7 +751,7 @@ class HistoryList(QtWidgets.QWidget, Themed):
             p.setPen(theme.text())
             p.drawText(QtCore.QRectF(24, y, 80, 30), Qt.AlignmentFlag.AlignVCenter, r.get("name", ""))
             kind = r.get("kind")
-            desc = "新邮件" if kind == "mail" else (f"{r['sender']} 发来消息" if r.get("sender") else "新消息")
+            desc = "新邮件" if kind in ("mail", "gmail") else (f"{r['sender']} 发来消息" if r.get("sender") else "新消息")
             p.setFont(ui_font(12.5))
             p.setPen(theme.text2())
             p.drawText(QtCore.QRectF(100, y, self.width() - 170, 30), Qt.AlignmentFlag.AlignVCenter,
@@ -613,10 +771,12 @@ class MessagesPage(Page):
             "qq": AppTile("qq", "QQ", G.CHAT),
             "wechat": AppTile("wechat", "微信", G.MESSAGE),
             "mail": AppTile("mail", "邮件", G.MAIL),
+            "gmail": AppTile("gmail", "Gmail", G.MAIL),
         }
         for k, t in self.tiles.items():
             t.clicked.connect(lambda k=k: self._open(k))
         self.hist = HistoryList()
+        self.hist.row_clicked.connect(self._open_row)
         sc = ScrollArea()
         lay = QtWidgets.QVBoxLayout(sc.inner)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -627,7 +787,27 @@ class MessagesPage(Page):
         head = hbox(None, clear)
         self.setLayout(vbox(hbox(*self.tiles.values(), spacing=8), head, (sc, 1), spacing=8))
 
+    def _open_row(self, row: dict):
+        jumper = getattr(self.ctx, "jump_to_notification", None)
+        if callable(jumper):
+            jumper(row)
+        else:
+            self._open(row.get("kind", ""))
+            return
+        if self.island:
+            self.island.collapse()
+
     def _open(self, kind):
+        if kind == "gmail":
+            self.ctx.notify.clear("gmail")
+            url = (cfg.get("notify.open.gmail") or "").strip() or "https://mail.google.com/"
+            try:
+                os.startfile(url)  # noqa: S606
+            except OSError:
+                launch(url)
+            if self.island:
+                self.island.collapse()
+            return
         self.ctx.notify.open(kind)
         if self.island:
             self.island.collapse()

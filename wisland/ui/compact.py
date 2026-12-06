@@ -340,6 +340,12 @@ class CompactView:
             return -1, "", ""
         return self.lyrics.at(self.media_pos())
 
+    def lyric_now_progress(self) -> tuple[int, str, str, float]:
+        """-> (行号, 歌词, 翻译, 逐字进度 0..1)。"""
+        if not self.lyrics or not self.media.get("title"):
+            return -1, "", "", 0.0
+        return self.lyrics.progress_at(self.media_pos())
+
     # --- 实时字幕 ---
     def set_sub_running(self, on: bool):
         self.sub_on = bool(on)
@@ -418,8 +424,9 @@ class CompactView:
         if m == "subtitle":
             return W_TEXT + nb * 12, H_SUB                        # 固定宽度：说话时不会一直伸缩
         if m == "media":
-            if not self.playing() and not self.media.get("title"):
-                return 190 + nb * 12, H_MEDIA
+            if not self.playing():
+                w = (150 + (64 if self.weather else 0) + nb * 14) if self.media.get("title") else (190 + nb * 12)
+                return w, H_IDLE
             return max(300, self._lyr_w) + 34 + nb * 12, H_MEDIA
         if m == "pet":
             return 150 + nb * 14, H_IDLE
@@ -535,7 +542,7 @@ class CompactView:
 
     def _badges(self, p, right: float, cy: float, a: float) -> float:
         x = right
-        for kind in ("mail", "wechat", "qq"):
+        for kind in ("gmail", "mail", "feishu", "dingtalk", "wechat", "qq"):
             if self.badges.get(kind):
                 c = QtGui.QColor(KIND_COLORS.get(kind, KIND_COLORS["other"]))
                 c.setAlphaF(a)
@@ -545,8 +552,27 @@ class CompactView:
                 x -= 13
         return x
 
+    def set_focus(self, text: str = "", label: str = ""):
+        self.focus_text = text or ""
+        self.focus_label = label or ""
+
     def _paint_idle(self, p, r, a):
         cy = r.center().y()
+        focus_txt = getattr(self, "focus_text", "")
+        if focus_txt:
+            p.setFont(ui_font(14.5, W.DemiBold, num=True))
+            p.setPen(theme.accent)
+            p.drawText(QtCore.QRectF(r.x() + 16, r.y(), 96, r.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, focus_txt)
+            x = r.right() - 16
+            x = self._badges(p, x, cy, a) - 4
+            lbl = getattr(self, "focus_label", "")
+            if lbl:
+                p.setFont(ui_font(12, W.Medium))
+                p.setPen(theme.text2(a))
+                p.drawText(QtCore.QRectF(r.x() + 92, r.y(), max(20.0, x - (r.x() + 92)), r.height()),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, lbl)
+            return
         now = time.localtime()
         p.setFont(ui_font(15, W.DemiBold, num=True))
         p.setPen(theme.text(a))
@@ -597,26 +623,31 @@ class CompactView:
         p.setFont(icon_font(14))
         p.setPen(theme.text(a))
         p.drawText(pr, Qt.AlignmentFlag.AlignCenter, G.PAUSE if self.media.get("playing") else G.PLAY)
-        bars_w = 26
-        bx = pr.left() - 6 - bars_w
-        t = time.monotonic()
-        pk = clamp(self._peak * 1.6, 0, 1)
-        for i in range(4):
-            target = 0.18 + pk * (0.55 + 0.45 * math.sin(t * (7.3 + i * 2.1) + i * 1.7) ** 2)
-            self._bars[i] += (target - self._bars[i]) * 0.35
-            h = 4 + 14 * self._bars[i]
-            br = QtCore.QRectF(bx + i * 7, cy - h / 2, 3.6, h)
-            c = theme.text(0.85 * a)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(c)
-            p.drawRoundedRect(br, 1.8, 1.8)
-        # 中间：当前歌词（有歌词时）或 标题 · 歌手，过长时滚动
+        is_playing = self.playing()
+        if is_playing:
+            bars_w = 26
+            bx = pr.left() - 6 - bars_w
+            t = time.monotonic()
+            pk = clamp(self._peak * 1.6, 0, 1)
+            for i in range(4):
+                target = 0.18 + pk * (0.55 + 0.45 * math.sin(t * (7.3 + i * 2.1) + i * 1.7) ** 2)
+                self._bars[i] += (target - self._bars[i]) * 0.35
+                h = 4 + 14 * self._bars[i]
+                br = QtCore.QRectF(bx + i * 7, cy - h / 2, 3.6, h)
+                c = theme.text(0.85 * a)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(c)
+                p.drawRoundedRect(br, 1.8, 1.8)
+            tw = bx - 10 - (cr.right() + 10)
+        else:
+            t = time.monotonic()
+            tw = pr.left() - 6 - (cr.right() + 10)
+        # 中间：播放时显示逐字高亮歌词（有歌词时）或 标题 · 歌手；暂停时缩回正常大小仅显示标题
         tx = cr.right() + 10
-        tw = bx - 10 - tx
         title = self.media.get("title", "")
         artist = self.media.get("artist", "")
-        text = f"{title}  ·  {artist}" if artist else title
-        idx, line, _tr = self.lyric_now()
+        text = (f"{title}  ·  {artist}" if artist else title) if is_playing else title
+        idx, line, _tr, frac = self.lyric_now_progress() if is_playing else (-1, "", "", 0.0)
         if line:
             text = line
         if idx != self._lyr_idx:                      # 换行：旧行上移淡出，新行从下方淡入
@@ -635,26 +666,39 @@ class CompactView:
                        Qt.AlignmentFlag.AlignVCenter | (Qt.AlignmentFlag.AlignHCenter if line else Qt.AlignmentFlag.AlignLeft),
                        fm.elidedText(self._lyr_prev, Qt.TextElideMode.ElideRight, int(tw)))
         p.translate(0, 9 * (1 - k) if self._lyr_prev else 0)
-        p.setPen(theme.text(a * (k if self._lyr_prev else 1.0)))
-        t = t - self._lyr_t                           # 滚动从这一行出现时开始计时
-        if full <= tw:
-            # 歌词居中显示；歌名 · 歌手靠左
-            h_al = Qt.AlignmentFlag.AlignHCenter if line else Qt.AlignmentFlag.AlignLeft
-            p.drawText(QtCore.QRectF(tx, r.y(), tw, r.height()), Qt.AlignmentFlag.AlignVCenter | h_al, text)
+        fade_a = a * (k if self._lyr_prev else 1.0)
+        if line:
+            # 逐字歌词：底色半透明 + 按逐字进度裁剪高亮叠加（卡拉 OK 流动扫光）
+            if full <= tw:
+                draw_x = tx + (tw - full) / 2.0
+            else:
+                # 过长时跟随当前唱到的字平滑滚屏
+                cur_px = full * frac
+                off = clamp(cur_px - tw * 0.45, 0.0, max(0.0, full - tw))
+                draw_x = tx - off
+            base_rect = QtCore.QRectF(draw_x, r.y(), full + 4, r.height())
+            p.setPen(theme.text(0.38 * fade_a))
+            p.drawText(base_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            if frac > 0.002:
+                p.save()
+                lit_w = full * frac + 2.0
+                p.setClipRect(QtCore.QRectF(draw_x, r.y(), lit_w, r.height()), Qt.ClipOperation.IntersectClip)
+                p.setPen(theme.text(fade_a))
+                p.drawText(base_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+                p.restore()
         else:
-            gap = 40
-            period = (full + gap) / 34.0      # 34 px/s
-            ph = (t % (period + 2.0))
-            off = 0 if ph < 2.0 else (ph - 2.0) * 34.0
-            for k in (0, 1):
-                p.drawText(QtCore.QRectF(tx - off + k * (full + gap), r.y(), full + 4, r.height()),
-                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
-            # 两端渐隐
-            for left in (True, False):
-                g = QtGui.QLinearGradient(tx if left else tx + tw - 14, 0, tx + 14 if left else tx + tw, 0)
-                g.setColorAt(0 if left else 1, QtGui.QColor(0, 0, 0, 255))
-                g.setColorAt(1 if left else 0, QtGui.QColor(0, 0, 0, 0))
-            # （渐隐需要独立图层，代价较高，这里省略，靠裁剪即可）
+            p.setPen(theme.text(fade_a))
+            t = t - self._lyr_t
+            if full <= tw:
+                p.drawText(QtCore.QRectF(tx, r.y(), tw, r.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            else:
+                gap = 40
+                period = (full + gap) / 34.0
+                ph = (t % (period + 2.0))
+                off = 0 if ph < 2.0 else (ph - 2.0) * 34.0
+                for j in (0, 1):
+                    p.drawText(QtCore.QRectF(tx - off + j * (full + gap), r.y(), full + 4, r.height()),
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
         p.restore()
 
     def _paint_activity(self, p, r, a):
