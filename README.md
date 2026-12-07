@@ -15,7 +15,10 @@
 
 </div>
 
-<p align="center"><img src="docs/home.png" width="720" alt="Wisland Plus 预览"></p>
+<p align="center"><img src="docs/desktop-showcase.jpg" width="880" alt="Wisland Plus 与 ClearDesk Plus 联用实机桌面效果：顶部液态灵动岛实时歌词"></p>
+<p align="center"><em>实机桌面效果（顶部居中为 Wisland Plus 液态灵动岛，正在显示专辑封面、实时滚动歌词与频谱动效）</em></p>
+
+<p align="center"><img src="docs/home.png" width="720" alt="Wisland Plus 展开态预览"></p>
 
 ---
 
