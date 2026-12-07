@@ -113,8 +113,10 @@ class MediaService(QtCore.QObject):
         self._track_key = None
         self._cover_tries = 0
         self._last_emit = None
+        self._emitted_state: dict | None = None
         self._netease = NeteaseLog()
         self._smtc_clock = {"key": None, "pos": 0.0, "stamp": 0.0}
+        self._smtc_clocks: dict = {}
 
     # ---------------- 生命周期 ----------------
     def start(self):
@@ -217,17 +219,33 @@ class MediaService(QtCore.QObject):
                         smtc_title = (props_chk.title or "").strip() if props_chk else ""
                 except Exception:  # noqa: BLE001
                     pass
+            # 即使当前焦点被其他媒体（如浏览器视频）打断，也用网易云自身的 SMTC 会话同步其真实播放/暂停状态
+            ne_session = s if (s is not None and "cloudmusic" in aid) else next(
+                (x for x in sessions if "cloudmusic" in (x.source_app_user_model_id or "").lower()), None
+            )
+            ne_smtc_playing = None
+            if ne_session is not None:
+                try:
+                    ninfo = ne_session.get_playback_info()
+                    if ninfo is not None:
+                        ne_smtc_playing = int(ninfo.playback_status) == _PLAYING
+                    if not smtc_title and ne_session is not s:
+                        nprops = await ne_session.try_get_media_properties_async()
+                        smtc_title = (nprops.title or "").strip() if nprops else ""
+                except Exception:  # noqa: BLE001
+                    pass
             # 若网易云 SMTC 已切到新歌，说明 cloudmusic.elog 滞后了，不能继续用旧日志
             ne_fresh = True
-            if "cloudmusic" in aid and smtc_title:
+            if ne_session is not None and smtc_title:
                 nt = (ne.get("title") or "").strip().casefold()
                 st_t = smtc_title.casefold()
                 if nt and st_t and nt != st_t and nt not in st_t and st_t not in nt:
                     ne_fresh = False
+            if ne_fresh and ne_smtc_playing is not None and ne["playing"] != ne_smtc_playing:
+                self._netease.sync_playing(ne_smtc_playing)
+                ne = self._netease.snapshot() or dict(ne, playing=ne_smtc_playing)
             if ne_fresh and (s is None or "cloudmusic" in aid or (ne["playing"] and not smtc_playing)):
-                self._session = s if s is not None and "cloudmusic" in aid else None
-                if s is not None and "cloudmusic" in aid:
-                    ne = dict(ne, playing=smtc_playing)
+                self._session = ne_session if (s is not None and "cloudmusic" in aid) else None
                 await self._publish_netease(ne)
                 return
         self._session = s
@@ -281,13 +299,18 @@ class MediaService(QtCore.QObject):
         # 网易云等播放器通过 SMTC 上报时可能不提供进度（pos=0, dur=0），用本地计时器平滑推进供歌词同步
         now_m = time.monotonic()
         if dur <= 0 and pos <= 0 and title:
-            ck = self._smtc_clock
-            if ck["key"] != key:
-                ck["key"], ck["pos"], ck["stamp"] = key, 0.0, now_m
+            ck = self._smtc_clocks.get(key)
+            if ck is None:
+                ck = {"key": key, "pos": 0.0, "stamp": now_m}
+                self._smtc_clocks[key] = ck
+                if len(self._smtc_clocks) > 8:
+                    self._smtc_clocks.pop(next(iter(self._smtc_clocks)))
             else:
-                if playing:
-                    ck["pos"] += max(0.0, now_m - ck["stamp"])
+                dt = max(0.0, now_m - ck["stamp"])
+                if playing and dt <= 5.0:
+                    ck["pos"] += dt
                 ck["stamp"] = now_m
+            self._smtc_clock = ck
             pos = ck["pos"]
         else:
             self._smtc_clock = {"key": key, "pos": pos, "stamp": now_m}
@@ -332,17 +355,21 @@ class MediaService(QtCore.QObject):
 
     def _publish(self, st: dict, force: bool = False):
         cmp = {k: v for k, v in st.items() if k not in ("stamp", "position")}
-        prev = self.state
+        prev = self._emitted_state or self.state
         drift = False
         if prev.get("has_session") and st.get("has_session"):
-            # 位置与外推值差太多（拖动进度、暂停时）才视为变化
+            # 与上次实际发给界面的状态比较外推位置，防止多次小偏移累积导致界面停滞或跑偏
             expect = prev.get("position", 0.0)
             if prev.get("playing"):
-                expect += st["stamp"] - prev.get("stamp", st["stamp"])
-            drift = abs(expect - st["position"]) > 1.5
+                expect += max(0.0, st["stamp"] - prev.get("stamp", st["stamp"]))
+            dur = st.get("duration") or prev.get("duration") or 0.0
+            if dur > 0:
+                expect = min(expect, dur)
+            drift = abs(expect - st["position"]) > 1.2
         self.state = st
         if force or drift or cmp != self._last_emit:
             self._last_emit = cmp
+            self._emitted_state = dict(st)
             self.changed.emit(dict(st))
 
     async def _read_cover(self, props):

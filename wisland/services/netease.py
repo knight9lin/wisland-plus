@@ -37,6 +37,7 @@ NEWLINE = _INV[0x0A]                 # 日志里的换行也是编码过的
 _HEADER = re.compile(r"^\[(\d+):(\d+):(\d{4}/\d{6}):(\d+):([A-Z]+):")
 _SEEK = re.compile(r'"setPlayingPosition"\s*,\s*(-?\d+(?:\.\d+)?)')
 _STATE = re.compile(r'"native[^"]*state"\s*,\s*(\d+)')
+_PAUSE_RESUME = re.compile(r'"(pause|resume)"\s*,\s*"[^"]+"')
 _EXIT = re.compile(r"Process\s+(\d+)\s+exited")
 
 _k32 = ctypes.WinDLL("kernel32")
@@ -93,6 +94,23 @@ class NeteaseLog:
         self.anchor = 0.0           # 播放中：位置 = pos + (now - anchor)
         self.anchored = False
         self.pid = 0
+        self._smtc_sync_at = 0.0
+
+    def sync_playing(self, playing: bool, at: float | None = None):
+        """当 SMTC 播放/暂停状态领先于缓冲日志时，同步内部时钟，防止暂停后走表或恢复后停滞。"""
+        with self._lock:
+            if not self.track:
+                return
+            playing = bool(playing)
+            if self.playing == playing:
+                return
+            now = time.monotonic() if at is None else at
+            cur = self._now_pos(now)
+            if self.track.get("duration"):
+                cur = min(cur, self.track["duration"])
+            self.playing = playing
+            self.pos, self.anchor, self.anchored = cur, now, True
+            self._smtc_sync_at = now
 
     # ---------------- 读取 ----------------
     def poll(self):
@@ -157,8 +175,15 @@ class NeteaseLog:
                 self.track, self.pid = t, pid
                 self.playing = '"playOneTrackInPlayingList"' in line
                 self.pos, self.anchor, self.anchored = 0.0, at, False
+                self._smtc_sync_at = 0.0
             elif t and self.track and not self.track.get("title"):
                 self.track.update({k: v for k, v in t.items() if v})
+            return
+        if "native播放结束" in line or '"onPlayEnd' in line:
+            if self.track:
+                self.playing = False
+                self.pos, self.anchor, self.anchored = 0.0, at, False
+                self._smtc_sync_at = 0.0
             return
         sk = _SEEK.search(line)
         if sk:
@@ -166,18 +191,40 @@ class NeteaseLog:
             return
         stt = _STATE.search(line)
         if stt:
-            cur = self._now_pos(at)
-            self.playing = stt.group(1) == "1"
-            self.pos, self.anchor, self.anchored = cur, at, True
+            if self._smtc_sync_at > 0 and at < self._smtc_sync_at - 1.0:
+                return
+            new_playing = stt.group(1) == "1"
+            if new_playing != self.playing or not self.anchored:
+                cur = self._now_pos(at)
+                if self.track and self.track.get("duration"):
+                    cur = min(cur, self.track["duration"])
+                self.playing = new_playing
+                self.pos, self.anchor, self.anchored = cur, at, True
+            return
+        pr = _PAUSE_RESUME.search(line)
+        if pr:
+            if self._smtc_sync_at > 0 and at < self._smtc_sync_at - 1.0:
+                return
+            new_playing = pr.group(1) == "resume"
+            if new_playing != self.playing:
+                cur = self._now_pos(at)
+                if self.track and self.track.get("duration"):
+                    cur = min(cur, self.track["duration"])
+                self.playing = new_playing
+                self.pos, self.anchor, self.anchored = cur, at, True
             return
         if '"native' in line and "load" in line and "完成" in line:
             d = _json(line) or {}
             sid = str(d.get("songId") or "")
-            if self.track and sid == self.track["id"] and self.playing and not self.anchored:
-                self.pos, self.anchor = 0.0, at          # 缓冲结束、真正出声：校正进度
+            if self.track and sid == self.track["id"]:
+                # 新起播或单曲循环重播：重置进度为 0
+                self.playing = True
+                self.pos, self.anchor, self.anchored = 0.0, at, False
+                self._smtc_sync_at = 0.0
             elif sid and (self.track is None or sid != self.track["id"]):
                 self.track = {"id": sid, "title": "", "artist": "", "album": "", "duration": 0.0, "cover": ""}
                 self.playing, self.pos, self.anchor, self.anchored, self.pid = True, 0.0, at, False, pid
+                self._smtc_sync_at = 0.0
 
     # ---------------- 输出 ----------------
     def snapshot(self) -> dict | None:

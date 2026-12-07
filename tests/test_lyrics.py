@@ -90,3 +90,63 @@ class LyricsRetryTests(unittest.TestCase):
         with patch("wisland.services.lyrics.run_bg") as request:
             self.assertIsNone(self.service.get(TRACK))
             request.assert_not_called()
+
+
+class NeteaseSyncTests(unittest.TestCase):
+    """网易云单曲循环、暂停/打断后恢复播放时，进度与歌词同步不能卡死。"""
+
+    def _feed(self, ne, line, at_mono):
+        with patch("wisland.services.netease._event_mono", return_value=at_mono):
+            ne._line(line)
+
+    def test_single_song_loop_resets_position_to_zero(self):
+        from wisland.services.netease import NeteaseLog
+
+        ne = NeteaseLog(path="__nonexistent__")
+        self._feed(ne, '[1:2:1207/220000:1000:INFO:app.cpp(1)] 【playing】,"playOneTrackInPlayingList",{"track":{"id":3462300238,"name":"Song","duration":172400,"artists":[{"name":"A"}],"album":{"name":"B"}}}', 100.0)
+        self._feed(ne, '[1:2:1207/220000:1100:INFO:app.cpp(1)] 【playing】,"native播放资源load完成，开始播放",{"songId":"3462300238"}', 100.1)
+        self._feed(ne, '[1:2:1207/220000:1150:INFO:app.cpp(1)] 【playing】,"native播放state",1,"3462300238_AAA"', 100.15)
+        # 播放结束并单曲循环重播同一首
+        self._feed(ne, '[1:2:1207/220252:173500:INFO:app.cpp(1)] 【playing】,"3462300238_AAAnative播放结束---",{"reason":"end","code":0,"playedTime":172400}', 272.5)
+        self._feed(ne, '[1:2:1207/220252:173600:INFO:app.cpp(1)] 【playing】,"native播放资源load完成，开始播放",{"songId":"3462300238"}', 272.6)
+        self._feed(ne, '[1:2:1207/220252:173650:INFO:app.cpp(1)] 【playing】,"native播放state",1,"3462300238_BBB"', 272.65)
+        with patch("wisland.services.netease.time.monotonic", return_value=282.65), \
+             patch("wisland.services.netease.psutil.pid_exists", return_value=True):
+            snap = ne.snapshot()
+        self.assertTrue(snap["playing"])
+        self.assertAlmostEqual(snap["position"], 10.05, delta=0.2)
+
+    def test_smtc_pause_and_resume_syncs_clock_even_when_elog_lags(self):
+        from wisland.services.netease import NeteaseLog
+
+        ne = NeteaseLog(path="__nonexistent__")
+        self._feed(ne, '[1:2:1207/220000:1000:INFO:app.cpp(1)] 【playing】,"playOneTrackInPlayingList",{"track":{"id":100,"name":"Song","duration":200000,"artists":[{"name":"A"}],"album":{"name":"B"}}}', 100.0)
+        self._feed(ne, '[1:2:1207/220000:1100:INFO:app.cpp(1)] 【playing】,"native播放state",1,"100_AAA"', 100.0)
+        # 播放 30s 后被暂停/打断（SMTC 立刻变为暂停，但 elog 尚未落盘）
+        ne.sync_playing(False, at=130.0)
+        # 暂停持续 60s 后恢复播放（SMTC 立刻变为播放，elog 仍未落盘）
+        ne.sync_playing(True, at=190.0)
+        # 此时迟到的旧暂停日志（at=130.0）才刷盘，不能把当前播放状态覆盖回暂停
+        self._feed(ne, '[1:2:1207/220030:31000:INFO:app.cpp(1)] 【playing】,"native播放state",2,"100_AAA"', 130.0)
+        with patch("wisland.services.netease.time.monotonic", return_value=205.0), \
+             patch("wisland.services.netease.psutil.pid_exists", return_value=True):
+            snap = ne.snapshot()
+        self.assertTrue(snap["playing"])
+        self.assertAlmostEqual(snap["position"], 45.0, delta=0.2)
+
+    def test_media_publish_detects_cumulative_drift(self):
+        from wisland.services.media import MediaService
+
+        svc = MediaService()
+        emitted = []
+        svc.changed.connect(emitted.append)
+        base = {"has_session": True, "app_id": "cloudmusic.exe", "app_name": "网易云音乐",
+                "title": "Song", "artist": "A", "album": "B", "playing": True,
+                "position": 40.0, "duration": 200.0, "stamp": 100.0,
+                "can_prev": True, "can_next": True, "song_id": "100", "source": "netease"}
+        svc._publish(dict(base))
+        self.assertEqual(len(emitted), 1)
+        # 每次小幅偏离 0.7s，两次累计 1.4s > 1.2s 应触发重发同步界面
+        svc._publish(dict(base, position=40.0, stamp=100.7))
+        svc._publish(dict(base, position=40.0, stamp=101.4))
+        self.assertEqual(len(emitted), 2)
